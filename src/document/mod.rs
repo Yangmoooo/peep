@@ -146,6 +146,7 @@ pub struct CanonicalDocument {
     sections: Vec<Section>,
     toc: Vec<TocEntry>,
     styles: Vec<TextStyle>,
+    style_max_ends: Vec<usize>,
 }
 
 impl CanonicalDocument {
@@ -160,6 +161,15 @@ impl CanonicalDocument {
     pub fn toc(&self) -> &[TocEntry] { &self.toc }
 
     pub fn styles(&self) -> &[TextStyle] { &self.styles }
+
+    pub(crate) fn styles_in_range(&self, range: Range<usize>) -> Vec<&TextStyle> {
+        if range.start >= range.end || self.styles.is_empty() {
+            return Vec::new();
+        }
+        let hi = self.styles.partition_point(|style| style.range.start < range.end);
+        let lo = self.style_max_ends[..hi].partition_point(|&max_end| max_end <= range.start);
+        self.styles[lo..hi].iter().filter(|style| style.range.end > range.start).collect()
+    }
 
     fn new(
         text: String,
@@ -176,12 +186,10 @@ impl CanonicalDocument {
                 && (toc::label_is_landmark(&entry.label)
                     || toc::label_is_visible_at(&text, &entry.label, entry.offset))
         });
-        toc.sort_by_key(|entry| entry.offset);
+        toc.sort_by_key(|entry| (entry.offset, entry.depth));
         toc = toc.into_iter().fold(Vec::<TocEntry>::new(), |mut entries, entry| {
             let keep = entries.last().is_none_or(|previous| {
-                previous.offset != entry.offset
-                    || previous.depth != entry.depth
-                    || toc::labels_compatible(&previous.label, &entry.label)
+                previous.offset != entry.offset || previous.depth != entry.depth
             });
             if keep {
                 entries.push(entry);
@@ -189,12 +197,27 @@ impl CanonicalDocument {
             entries
         });
         styles.retain(|style| {
-            style.range.start <= style.range.end
+            style.range.start < style.range.end
                 && style.range.end <= text_len
                 && text.is_char_boundary(style.range.start)
                 && text.is_char_boundary(style.range.end)
         });
-        Self { total_chars: text.chars().count(), text, metadata, sections, toc, styles }
+        styles.sort_by_key(|style| (style.range.start, style.range.end));
+        let mut style_max_ends = Vec::with_capacity(styles.len());
+        let mut max_end = 0_usize;
+        for style in &styles {
+            max_end = max_end.max(style.range.end);
+            style_max_ends.push(max_end);
+        }
+        Self {
+            total_chars: text.chars().count(),
+            text,
+            metadata,
+            sections,
+            toc,
+            styles,
+            style_max_ends,
+        }
     }
 }
 
@@ -265,7 +288,7 @@ pub enum LoadError {
 
 struct AdapterInput<'a> {
     path: &'a Path,
-    bytes: &'a [u8],
+    bytes: Vec<u8>,
     limits: LoadOptions,
 }
 
@@ -326,8 +349,7 @@ pub fn open_document(
         .filter(|adapter| adapter.probe(&requested_path, prefix) > 0)
         .ok_or_else(|| LoadError::UnsupportedFormat(requested_path.clone()))?;
 
-    let output =
-        adapter.load(AdapterInput { path: &requested_path, bytes: &bytes, limits: options })?;
+    let output = adapter.load(AdapterInput { path: &requested_path, bytes, limits: options })?;
     let path = std::fs::canonicalize(&requested_path).unwrap_or(requested_path);
 
     Ok(LoadedDocument {

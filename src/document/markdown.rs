@@ -12,6 +12,7 @@ use super::{
     AdapterInput, AdapterOutput, CanonicalDocument, DocumentFormat, DocumentMetadata,
     FormatAdapter, LoadError, Section, TextStyle, TextStyleKind, TocEntry,
 };
+use crate::text_util::{collapse_whitespace, normalise_newlines};
 
 const MAX_TABLE_WIDTH: usize = 100;
 
@@ -30,7 +31,7 @@ impl FormatAdapter for MarkdownAdapter {
     }
 
     fn load(&self, input: AdapterInput<'_>) -> Result<AdapterOutput, LoadError> {
-        let bytes = input.bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(input.bytes);
+        let bytes = input.bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&input.bytes);
         let source = std::str::from_utf8(bytes).map_err(|_| LoadError::InvalidMarkdownEncoding)?;
         if source.len() > input.limits.max_text_bytes {
             return Err(LoadError::TextTooLarge { limit: input.limits.max_text_bytes });
@@ -359,7 +360,8 @@ impl MarkdownRenderer {
     }
 
     fn push_code_block_text(&mut self, value: &str) {
-        for character in value.replace("\r\n", "\n").replace('\r', "\n").chars() {
+        let mut chars = value.chars().peekable();
+        while let Some(character) = chars.next() {
             let at_line_start = self.code_block.as_ref().is_some_and(|block| block.at_line_start);
             if at_line_start {
                 self.push_line_prefix();
@@ -368,7 +370,15 @@ impl MarkdownRenderer {
                     block.at_line_start = false;
                 }
             }
-            if character == '\n' {
+            if character == '\r' {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                self.sink.ensure_newlines(1);
+                if let Some(block) = self.code_block.as_mut() {
+                    block.at_line_start = true;
+                }
+            } else if character == '\n' {
                 self.sink.ensure_newlines(1);
                 if let Some(block) = self.code_block.as_mut() {
                     block.at_line_start = true;
@@ -383,6 +393,7 @@ impl MarkdownRenderer {
 
     fn push_html(&mut self, html: &str, block: bool) {
         if html.trim().to_ascii_lowercase().starts_with("<br") {
+            self.flush_item_prefix();
             self.sink.ensure_newlines(1);
             self.push_line_prefix();
             return;
@@ -391,13 +402,15 @@ impl MarkdownRenderer {
         if visible.is_empty() {
             return;
         }
+        let had_prefix = self.pending_item_prefix.is_some();
+        self.flush_item_prefix();
         self.push_heading_label(&visible);
-        if block {
+        if block && !had_prefix {
             self.sink.ensure_newlines(2);
         }
         self.sink.push_text(&visible);
         if block {
-            self.sink.ensure_newlines(2);
+            self.sink.ensure_newlines(if self.lists.is_empty() { 2 } else { 1 });
         }
     }
 
@@ -427,6 +440,7 @@ struct StyledText {
     open_styles: Vec<(TextStyleKind, usize)>,
     links: Vec<LinkFrame>,
     image: Option<ImageFrame>,
+    expand_tabs: bool,
 }
 
 struct LinkFrame {
@@ -440,15 +454,33 @@ struct ImageFrame {
 }
 
 impl StyledText {
+    fn for_table_cell() -> Self { Self { expand_tabs: true, ..Self::default() } }
+
     fn len(&self) -> usize { self.text.len() }
 
     fn push_text(&mut self, value: &str) {
-        for character in value.replace("\r\n", "\n").replace('\r', "\n").chars() {
-            self.push_char(character);
+        let mut chars = value.chars().peekable();
+        while let Some(character) = chars.next() {
+            if character == '\r' {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                self.push_char('\n');
+            } else {
+                self.push_char(character);
+            }
         }
     }
 
     fn push_char(&mut self, character: char) {
+        if character == '\t' && self.expand_tabs {
+            if let Some(image) = self.image.as_mut() {
+                image.alt.push_str("    ");
+            } else {
+                self.text.push_str("    ");
+            }
+            return;
+        }
         if character.is_control() && !matches!(character, '\n' | '\t') {
             return;
         }
@@ -606,7 +638,7 @@ impl TableBuilder {
                 self.current_row = Some(TableRow { cells: Vec::new(), header: self.in_head });
             }
             Event::End(TagEnd::TableRow) => self.finish_row(),
-            Event::Start(Tag::TableCell) => self.current_cell = Some(StyledText::default()),
+            Event::Start(Tag::TableCell) => self.current_cell = Some(StyledText::for_table_cell()),
             Event::End(TagEnd::TableCell) => {
                 if let Some(mut cell) = self.current_cell.take() {
                     cell.finish();
@@ -648,8 +680,12 @@ impl TableBuilder {
             }
             Event::End(TagEnd::Image) => self.with_cell(StyledText::end_image),
             Event::Html(html) | Event::InlineHtml(html) => {
-                let visible = visible_html_text(&html);
-                self.with_cell(|cell| cell.push_text(&visible));
+                if html.trim().to_ascii_lowercase().starts_with("<br") {
+                    self.with_cell(|cell| cell.ensure_newlines(1));
+                } else {
+                    let visible = visible_html_text(&html);
+                    self.with_cell(|cell| cell.push_text(&visible));
+                }
             }
             Event::TaskListMarker(checked) => {
                 self.with_cell(|cell| cell.push_literal(if checked { "[x] " } else { "[ ] " }));
@@ -958,20 +994,8 @@ fn heading_level(level: HeadingLevel) -> u8 {
 
 fn quote_prefix(depth: usize) -> String { "│ ".repeat(depth) }
 
-fn collapse_whitespace(value: &str) -> String {
-    value.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
 fn sanitise_inline(value: &str) -> String {
     value.chars().filter(|character| !character.is_control()).collect::<String>().trim().to_owned()
-}
-
-fn normalise_newlines(value: &str) -> String {
-    if value.contains('\r') {
-        value.replace("\r\n", "\n").replace('\r', "\n")
-    } else {
-        value.to_owned()
-    }
 }
 
 #[cfg(test)]
@@ -1070,5 +1094,18 @@ mod tests {
         assert!(rendered.text.contains("下一行"));
         assert!(!rendered.text.contains("danger"));
         assert!(!rendered.text.contains("<div>"));
+    }
+
+    #[test]
+    fn handles_br_in_table_cells_tabs_and_html_list_items() {
+        let rendered = render(
+            "| A | B |\n|---|---|\n| line1<br>line2 | a\tb |\n\n- <div>html item</div>\n\npara\tindent\n",
+        );
+        assert!(rendered.text.contains("line1"));
+        assert!(rendered.text.contains("line2"));
+        assert!(!rendered.text.contains("line1line2"));
+        assert!(rendered.text.contains("a    b"));
+        assert!(rendered.text.contains("- html item"));
+        assert!(rendered.text.contains("para\tindent"));
     }
 }

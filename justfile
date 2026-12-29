@@ -24,7 +24,7 @@ check:
     cargo check
 
 test:
-    cargo test
+    cargo test --locked --all-targets
 
 clean:
     cargo clean
@@ -36,7 +36,7 @@ fmt:
     cargo +nightly fmt
 
 lint:
-    cargo clippy -- -D warnings
+    cargo clippy --locked --all-targets --all-features -- -D warnings
 
 lint-fix:
     cargo clippy --fix --allow-dirty --allow-staged

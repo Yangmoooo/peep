@@ -1,6 +1,5 @@
 use std::ops::Range;
 
-use directories::UserDirs;
 use ratatui::Frame;
 use ratatui::buffer::CellDiffOption;
 use ratatui::layout::{Constraint, Direction, Layout, Margin, Position, Rect};
@@ -14,8 +13,9 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::{App, InputMode};
-use crate::document::{CanonicalDocument, TextStyleKind};
+use crate::document::{CanonicalDocument, TextStyle, TextStyleKind};
 use crate::terminal_palette;
+use crate::text_util::{compact_home, expand_tabs_for_display, grapheme_display_width};
 use crate::theme::Theme;
 use crate::viewport::VisualLine;
 
@@ -56,9 +56,17 @@ fn render_body(frame: &mut Frame<'_>, app: &mut App, area: Rect, theme: Theme) {
     );
     let visual_lines = app.visible_lines(body.width as usize, body.height as usize);
     let lines = if let Some(loaded) = app.document() {
+        let visible_styles =
+            if let (Some(first), Some(last)) = (visual_lines.first(), visual_lines.last()) {
+                loaded.document().styles_in_range(first.range().start..last.range().end)
+            } else {
+                Vec::new()
+            };
         visual_lines
             .iter()
-            .map(|line| styled_line(loaded.document(), line, app.current_match(), theme))
+            .map(|line| {
+                styled_line(loaded.document(), line, &visible_styles, app.current_match(), theme)
+            })
             .collect::<Vec<_>>()
     } else {
         Vec::new()
@@ -70,6 +78,14 @@ fn render_composer(frame: &mut Frame<'_>, app: &App, area: Rect, theme: Theme) {
     let area = area.inner(Margin { horizontal: 1, vertical: 0 });
     let surface_style = theme.surface;
     let text = app.composer_text();
+    let prompt = app.composer_prompt();
+    let prompt_cols = UnicodeWidthStr::width(prompt);
+    let available_input_width = area.width.saturating_sub(3 + prompt_cols as u16) as usize;
+    let (visible_text, cursor_cols) = if app.input_mode() != InputMode::Normal {
+        visible_input_window(&text, app.composer_cursor_byte(), available_input_width)
+    } else {
+        (text.as_str(), 0)
+    };
     let prompt_style = match app.input_mode() {
         InputMode::Command | InputMode::Search | InputMode::Filter => {
             surface_style.patch(theme.accent).add_modifier(Modifier::BOLD)
@@ -83,8 +99,8 @@ fn render_composer(frame: &mut Frame<'_>, app: &App, area: Rect, theme: Theme) {
         InputMode::Normal => surface_style.patch(theme.muted),
     };
     let line = Line::from(vec![
-        Span::styled(app.composer_prompt(), prompt_style),
-        Span::styled(text.as_str(), text_style),
+        Span::styled(prompt, prompt_style),
+        Span::styled(visible_text, text_style),
     ]);
     let block = if theme.surface_visible {
         Block::default().padding(ratatui::widgets::Padding::new(2, 1, 1, 1))
@@ -98,7 +114,7 @@ fn render_composer(frame: &mut Frame<'_>, app: &App, area: Rect, theme: Theme) {
     frame.render_widget(surface, area);
 
     if app.input_mode() != InputMode::Normal {
-        let prompt_width = 4 + app.composer_cursor_width();
+        let prompt_width = 2 + prompt_cols + cursor_cols;
         let max_x = area.right().saturating_sub(1);
         let x = area.x.saturating_add(prompt_width.min(u16::MAX as usize) as u16).min(max_x);
         frame.set_cursor_position(Position::new(x, area.y.saturating_add(1)));
@@ -117,36 +133,22 @@ fn render_overlay(frame: &mut Frame<'_>, app: &mut App, body: Rect, theme: Theme
     let Some(kind) = app.overlay().map(|overlay| overlay.kind) else {
         return;
     };
-    let items = app.overlay_items();
-    let desired_height = (items.len().min(u16::MAX as usize) as u16).saturating_add(2).max(3);
     let width = body.width.saturating_sub(4).clamp(10, 80);
-    let height = desired_height.min(body.height.saturating_sub(1).max(3));
-    let area = centered_rect(width, height, body);
     let surface_style = theme.surface;
-    frame.render_widget(Clear, area);
 
-    let wrapped_items = (!kind.is_list())
-        .then(|| wrap_overlay_items(&items, area.width.saturating_sub(2) as usize));
-    let total_rows = wrapped_items.as_ref().map_or(items.len(), Vec::len);
-    let viewport_rows = area.height.saturating_sub(2) as usize;
-    app.set_overlay_layout(total_rows, viewport_rows);
-    let title = app.overlay_title().unwrap_or_default();
-    let overlay_block = || {
-        Block::default()
-            .title(title.as_str())
-            .title_style(surface_style.patch(theme.accent))
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(theme.border)
-            .style(surface_style)
-    };
-
-    if let Some(content_rows) = wrapped_items {
+    if !kind.is_list() {
+        let items = app.overlay_items();
+        let wrapped_items = wrap_overlay_items(&items, width.saturating_sub(2) as usize);
+        let total_rows = wrapped_items.len();
+        let (area, viewport_rows, title) =
+            prepare_overlay_frame(frame, app, body, width, total_rows);
         let scroll =
             app.overlay().map_or(0, |overlay| overlay.selected).min(u16::MAX as usize) as u16;
-        let content = Text::from(content_rows.into_iter().map(Line::from).collect::<Vec<_>>());
-        let paragraph =
-            Paragraph::new(content).style(surface_style).scroll((scroll, 0)).block(overlay_block());
+        let content = Text::from(wrapped_items.into_iter().map(Line::from).collect::<Vec<_>>());
+        let paragraph = Paragraph::new(content)
+            .style(surface_style)
+            .scroll((scroll, 0))
+            .block(overlay_block(&title, theme));
         frame.render_widget(paragraph, area);
 
         if total_rows > viewport_rows {
@@ -169,11 +171,13 @@ fn render_overlay(frame: &mut Frame<'_>, app: &mut App, body: Rect, theme: Theme
         return;
     }
 
+    let list_inner_width = width.saturating_sub(4) as usize;
+    let entries = app.overlay_list_entries(list_inner_width);
+    let (area, _, title) = prepare_overlay_frame(frame, app, body, width, entries.len());
+
     let selected = app.overlay().map_or(0, |overlay| overlay.selected);
-    let emphasis = (0..items.len()).map(|index| app.overlay_item_emphasis(index));
-    let list_items = items
+    let list_items = entries
         .into_iter()
-        .zip(emphasis)
         .map(|(item, emphasis)| {
             let Some(range) = emphasis.filter(|range| {
                 range.start < range.end
@@ -181,11 +185,11 @@ fn render_overlay(frame: &mut Frame<'_>, app: &mut App, body: Rect, theme: Theme
                     && item.is_char_boundary(range.start)
                     && item.is_char_boundary(range.end)
             }) else {
-                return ListItem::new(item);
+                return ListItem::new(expand_tabs_for_display(&item).into_owned());
             };
-            let before = item[..range.start].to_owned();
-            let matched = item[range.clone()].to_owned();
-            let after = item[range.end..].to_owned();
+            let before = expand_tabs_for_display(&item[..range.start]).into_owned();
+            let matched = expand_tabs_for_display(&item[range.clone()]).into_owned();
+            let after = expand_tabs_for_display(&item[range.end..]).into_owned();
             ListItem::new(Line::from(vec![
                 Span::raw(before),
                 Span::styled(matched, surface_style.patch(theme.matched)),
@@ -195,7 +199,7 @@ fn render_overlay(frame: &mut Frame<'_>, app: &mut App, body: Rect, theme: Theme
         .collect::<Vec<_>>();
     let list = List::new(list_items)
         .style(surface_style)
-        .block(overlay_block())
+        .block(overlay_block(&title, theme))
         .highlight_style(theme.selected)
         .highlight_symbol("› ");
 
@@ -204,6 +208,33 @@ fn render_overlay(frame: &mut Frame<'_>, app: &mut App, body: Rect, theme: Theme
     frame.render_stateful_widget(list, area, &mut state);
     force_redraw_selected_list_row(frame, area, selected, state.offset());
     app.set_overlay_list_offset(state.offset());
+}
+
+fn prepare_overlay_frame(
+    frame: &mut Frame<'_>,
+    app: &mut App,
+    body: Rect,
+    width: u16,
+    total_rows: usize,
+) -> (Rect, usize, String) {
+    let desired_height = (total_rows.min(u16::MAX as usize) as u16).saturating_add(2).max(3);
+    let height = desired_height.min(body.height.saturating_sub(1).max(3));
+    let area = centered_rect(width, height, body);
+    frame.render_widget(Clear, area);
+    let viewport_rows = area.height.saturating_sub(2) as usize;
+    app.set_overlay_layout(total_rows, viewport_rows);
+    let title = app.overlay_title().unwrap_or_default();
+    (area, viewport_rows, title)
+}
+
+fn overlay_block<'a>(title: &'a str, theme: Theme) -> Block<'a> {
+    Block::default()
+        .title(title)
+        .title_style(theme.surface.patch(theme.accent))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(theme.border)
+        .style(theme.surface)
 }
 
 fn force_redraw_selected_list_row(
@@ -233,6 +264,7 @@ fn force_redraw_selected_list_row(
 fn styled_line<'a>(
     document: &'a CanonicalDocument,
     visual: &VisualLine,
+    visible_styles: &[&TextStyle],
     current_match: Option<Range<usize>>,
     theme: Theme,
 ) -> Line<'a> {
@@ -240,15 +272,33 @@ fn styled_line<'a>(
     if range.is_empty() {
         return Line::default();
     }
+    let current_match = current_match.filter(|found| {
+        found.start < found.end
+            && found.end <= document.text().len()
+            && document.text().is_char_boundary(found.start)
+            && document.text().is_char_boundary(found.end)
+    });
+    let line_styles = visible_styles
+        .iter()
+        .copied()
+        .filter(|style| intersects(&range, &style.range()))
+        .collect::<Vec<_>>();
+    let has_match = current_match.as_ref().is_some_and(|found| intersects(&range, found));
+    if line_styles.is_empty() && !has_match {
+        return Line::from(Span::styled(
+            expand_tabs_for_display(&document.text()[range]),
+            theme.body,
+        ));
+    }
+
     let mut points = vec![range.start, range.end];
-    for style in document.styles() {
-        if intersects(&range, &style.range()) {
-            points.push(style.range().start.max(range.start));
-            points.push(style.range().end.min(range.end));
-        }
+    for style in &line_styles {
+        let style_range = style.range();
+        points.push(style_range.start.max(range.start));
+        points.push(style_range.end.min(range.end));
     }
     if let Some(found) = &current_match
-        && intersects(&range, found)
+        && has_match
     {
         points.push(found.start.max(range.start));
         points.push(found.end.min(range.end));
@@ -264,7 +314,7 @@ fn styled_line<'a>(
             (start < end).then(|| {
                 let mut style = theme.body;
                 for layer in 0..2 {
-                    for text_style in document.styles() {
+                    for text_style in &line_styles {
                         let kind = text_style.kind();
                         let style_range = text_style.range();
                         if text_style_layer(kind) == layer
@@ -291,11 +341,53 @@ fn styled_line<'a>(
                 {
                     style = style.patch(theme.matched);
                 }
-                Span::styled(&document.text()[start..end], style)
+                Span::styled(expand_tabs_for_display(&document.text()[start..end]), style)
             })
         })
         .collect::<Vec<_>>();
     Line::from(spans)
+}
+
+fn visible_input_window(text: &str, cursor_byte: usize, max_width: usize) -> (&str, usize) {
+    if max_width == 0 {
+        return ("", 0);
+    }
+    let cursor_byte = crate::text_util::floor_char_boundary(text, cursor_byte);
+    let prefix = &text[..cursor_byte];
+    let prefix_width = UnicodeWidthStr::width(prefix);
+    let total_width = UnicodeWidthStr::width(text);
+    if total_width <= max_width && prefix_width < max_width {
+        return (text, prefix_width);
+    }
+
+    let cursor_budget = max_width.saturating_sub(1);
+    let mut start = cursor_byte;
+    let mut cursor_cols = 0_usize;
+    if prefix_width <= cursor_budget {
+        start = 0;
+        cursor_cols = prefix_width;
+    } else {
+        for (offset, grapheme) in prefix.grapheme_indices(true).rev() {
+            let width = UnicodeWidthStr::width(grapheme);
+            if cursor_cols + width > cursor_budget {
+                break;
+            }
+            cursor_cols += width;
+            start = offset;
+        }
+    }
+
+    let mut end = start;
+    let mut used = 0_usize;
+    for (relative, grapheme) in text[start..].grapheme_indices(true) {
+        let width = UnicodeWidthStr::width(grapheme);
+        if used + width > max_width {
+            break;
+        }
+        used += width;
+        end = start + relative + grapheme.len();
+    }
+    (&text[start..end], cursor_cols)
 }
 
 fn text_style_layer(kind: TextStyleKind) -> u8 {
@@ -321,31 +413,18 @@ fn wrap_overlay_items(items: &[String], width: usize) -> Vec<String> {
             let mut row = String::new();
             let mut used = 0_usize;
             for grapheme in hard_line.graphemes(true) {
-                let grapheme_width = UnicodeWidthStr::width(grapheme);
+                let grapheme_width = grapheme_display_width(grapheme);
                 if used > 0 && used.saturating_add(grapheme_width) > width {
                     rows.push(std::mem::take(&mut row));
                     used = 0;
                 }
-                row.push_str(grapheme);
+                row.push_str(&expand_tabs_for_display(grapheme));
                 used = used.saturating_add(grapheme_width);
             }
             rows.push(row);
         }
     }
     rows
-}
-
-fn compact_home(path: &std::path::Path) -> String {
-    if let Some(home) = UserDirs::new().map(|directories| directories.home_dir().to_path_buf())
-        && let Ok(relative) = path.strip_prefix(home)
-    {
-        return if relative.as_os_str().is_empty() {
-            "~".to_owned()
-        } else {
-            format!("~/{}", relative.display())
-        };
-    }
-    path.display().to_string()
 }
 
 fn fit_status(left: &str, right: &str, width: usize) -> String {
@@ -495,5 +574,145 @@ mod tests {
     fn overlay_wrapping_counts_cjk_terminal_width() {
         let rows = wrap_overlay_items(&["中文测试".to_owned()], 4);
         assert_eq!(rows, ["中文", "测试"]);
+    }
+
+    #[test]
+    fn visible_input_window_scrolls_horizontally_to_keep_cursor_visible() {
+        let long = "e /Users/example/books/very/long/directory/novel.epub";
+        let (window, cursor_col) = visible_input_window(long, long.len(), 20);
+        assert!(window.ends_with("novel.epub"));
+        assert!(UnicodeWidthStr::width(window) <= 20);
+        assert!(cursor_col < 20);
+    }
+
+    #[test]
+    fn cjk_search_results_overlay_keeps_matched_text_visible() {
+        let directory = tempfile::tempdir().unwrap();
+        let book = directory.path().join("cjk.txt");
+        let text = format!("{}目标词{}\n", "汉".repeat(40), "字".repeat(40));
+        fs::write(&book, &text).unwrap();
+        let store = StateStore::at(directory.path().join("state")).unwrap();
+        let mut app = App::new(directory.path().to_path_buf(), store);
+        app.start_load(book);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while app.document().is_none() && Instant::now() < deadline {
+            app.poll_tasks();
+            thread::yield_now();
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+        for character in "目标词".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        while app.current_match().is_none() && Instant::now() < deadline {
+            app.poll_tasks();
+            thread::yield_now();
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Char(':'), KeyModifiers::NONE));
+        for character in "results".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+        let backend = TestBackend::new(90, 20);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let overlay_row = (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer.cell(Position::new(x, y)).unwrap().symbol())
+                    .collect::<String>()
+            })
+            .find(|row| row.contains("› 1/1"))
+            .expect("search results overlay row");
+        assert!(
+            overlay_row.replace(' ', "").contains("目标词"),
+            "rendered overlay row missed match: {overlay_row}"
+        );
+    }
+
+    #[test]
+    fn narrow_terminal_search_results_compress_prefix_to_keep_match_visible() {
+        let directory = tempfile::tempdir().unwrap();
+        let book = directory.path().join("many.txt");
+        let text = "前缀目标词后缀\n".repeat(1000);
+        fs::write(&book, &text).unwrap();
+        let store = StateStore::at(directory.path().join("state")).unwrap();
+        let mut app = App::new(directory.path().to_path_buf(), store);
+        app.start_load(book);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while app.document().is_none() && Instant::now() < deadline {
+            app.poll_tasks();
+            thread::yield_now();
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+        for character in "目标词".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        while app.current_match().is_none() && Instant::now() < deadline {
+            app.poll_tasks();
+            thread::yield_now();
+        }
+        // Step backward from Match 1/1000 to land on Match 1000/1000.
+        app.handle_key(KeyEvent::new(KeyCode::Char('N'), KeyModifiers::NONE));
+        while app.message.as_deref() != Some("Match 1000/1000") && Instant::now() < deadline {
+            app.poll_tasks();
+            thread::yield_now();
+        }
+        assert_eq!(app.message.as_deref(), Some("Match 1000/1000"));
+        app.handle_key(KeyEvent::new(KeyCode::Char(':'), KeyModifiers::NONE));
+        for character in "results".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.overlay_title().as_deref(), Some("Search results · 1000/1000"));
+
+        let backend = TestBackend::new(20, 12);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let overlay_row = (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer.cell(Position::new(x, y)).unwrap().symbol())
+                    .collect::<String>()
+            })
+            .find(|row| row.contains('›'))
+            .expect("selected search result row");
+        assert!(
+            overlay_row.contains("1000") && overlay_row.replace(' ', "").contains("目标词"),
+            "narrow overlay row missed ordinal or match: {overlay_row}"
+        );
+    }
+
+    #[test]
+    fn renders_txt_tabs_as_spaces_while_preserving_canonical_offsets() {
+        let directory = tempfile::tempdir().unwrap();
+        let book = directory.path().join("tabs.txt");
+        fs::write(&book, "a\tb\nc\td\nend\n").unwrap();
+        let store = StateStore::at(directory.path().join("state")).unwrap();
+        let mut app = App::new(directory.path().to_path_buf(), store);
+        app.start_load(book);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while app.document().is_none() && Instant::now() < deadline {
+            app.poll_tasks();
+            thread::yield_now();
+        }
+        assert_eq!(app.document().unwrap().document().text().find("end"), Some(8));
+
+        let backend = TestBackend::new(40, 10);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+        let rendered = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(!rendered.contains('\t'));
+        assert!(rendered.contains("a    b"));
     }
 }

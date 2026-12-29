@@ -11,6 +11,7 @@ use super::{
     FormatAdapter, LoadError, LoadWarning, Section, TextStyle, TextStyleKind, TocEntry,
     detect_chapter_headings,
 };
+use crate::text_util::collapse_whitespace;
 
 mod navigation;
 mod xhtml;
@@ -47,10 +48,11 @@ impl FormatAdapter for EpubAdapter {
     }
 
     fn load(&self, input: AdapterInput<'_>) -> Result<AdapterOutput, LoadError> {
-        let cursor = Cursor::new(input.bytes);
+        let cursor = Cursor::new(input.bytes.as_slice());
         let archive =
             ZipArchive::new(cursor).map_err(|error| LoadError::InvalidEpub(error.to_string()))?;
-        let mut archive = ArchiveReader::new(archive, input.limits.max_text_bytes)?;
+        let raw_budget = input.limits.max_text_bytes.saturating_mul(4).max(16 * 1024 * 1024);
+        let mut archive = ArchiveReader::new(archive, raw_budget);
         let mut warnings = Vec::new();
 
         let container_path = "META-INF/container.xml";
@@ -70,7 +72,12 @@ impl FormatAdapter for EpubAdapter {
                 "epub.package_missing",
                 "the OPF package was missing; recovered readable HTML files by filename",
             ));
-            return load_without_package(archive, input.path, warnings);
+            return load_without_package(
+                archive,
+                input.path,
+                input.limits.max_text_bytes,
+                warnings,
+            );
         };
 
         let package_xml = if let Some(xml) = archive.read_text(&opf_path, 4 * 1024 * 1024)? {
@@ -89,7 +96,12 @@ impl FormatAdapter for EpubAdapter {
                 "epub.package_missing",
                 "the declared OPF package was missing; recovered readable HTML files by filename",
             ));
-            return load_without_package(archive, input.path, warnings);
+            return load_without_package(
+                archive,
+                input.path,
+                input.limits.max_text_bytes,
+                warnings,
+            );
         };
         let package = match parse_package(&package_xml, &opf_path) {
             Ok(package) => package,
@@ -103,7 +115,12 @@ impl FormatAdapter for EpubAdapter {
                         "the OPF package was invalid ({error}); recovered HTML files by filename"
                     ),
                 ));
-                return load_without_package(archive, input.path, warnings);
+                return load_without_package(
+                    archive,
+                    input.path,
+                    input.limits.max_text_bytes,
+                    warnings,
+                );
             }
         };
 
@@ -130,27 +147,36 @@ impl FormatAdapter for EpubAdapter {
         )?;
         warnings.extend(assembled.warnings.iter().cloned());
 
-        let nav_toc =
-            package
-                .nav_path
-                .as_deref()
-                .and_then(|path| {
-                    archive.read_text(path, 8 * 1024 * 1024).ok().flatten().map(|html| {
-                        navigation::resolve(navigation::parse_nav(&html, path), &assembled)
-                    })
+        let mut nav_index = (package.nav_path.is_some() || package.ncx_path.is_some())
+            .then(|| navigation::NavigationIndex::new(&assembled));
+        let nav_toc = package
+            .nav_path
+            .as_deref()
+            .and_then(|path| {
+                archive.read_text(path, 8 * 1024 * 1024).ok().flatten().map(|html| {
+                    navigation::resolve(
+                        navigation::parse_nav(&html, path),
+                        &assembled,
+                        nav_index.as_mut().expect("index created for nav/ncx"),
+                    )
                 })
-                .unwrap_or_default();
-        let ncx_toc =
-            package
-                .ncx_path
-                .as_deref()
-                .and_then(|path| {
-                    archive.read_text(path, 8 * 1024 * 1024).ok().flatten().map(|xml| {
-                        navigation::resolve(navigation::parse_ncx(&xml, path), &assembled)
-                    })
+            })
+            .unwrap_or_default();
+        let ncx_toc = package
+            .ncx_path
+            .as_deref()
+            .and_then(|path| {
+                archive.read_text(path, 8 * 1024 * 1024).ok().flatten().map(|xml| {
+                    navigation::resolve(
+                        navigation::parse_ncx(&xml, path),
+                        &assembled,
+                        nav_index.as_mut().expect("index created for nav/ncx"),
+                    )
                 })
-                .unwrap_or_default();
+            })
+            .unwrap_or_default();
         let mut toc = navigation::choose_best([nav_toc, ncx_toc]);
+        let detected_fallback = nav_index.and_then(navigation::NavigationIndex::into_detected);
         if toc.is_empty() {
             toc = assembled.heading_toc;
             if !toc.is_empty() {
@@ -161,7 +187,7 @@ impl FormatAdapter for EpubAdapter {
             }
         }
         if toc.is_empty() {
-            toc = detect_chapter_headings(&assembled.text);
+            toc = detected_fallback.unwrap_or_else(|| detect_chapter_headings(&assembled.text));
             if !toc.is_empty() {
                 warnings.push(LoadWarning::new(
                     "epub.toc_recovered",
@@ -190,20 +216,14 @@ struct ArchiveReader<'a> {
 }
 
 impl<'a> ArchiveReader<'a> {
-    fn new(
-        mut archive: ZipArchive<Cursor<&'a [u8]>>,
-        text_budget: usize,
-    ) -> Result<Self, LoadError> {
-        let mut names = HashMap::new();
-        for index in 0..archive.len() {
-            let file = archive
-                .by_index(index)
-                .map_err(|error| LoadError::InvalidEpub(error.to_string()))?;
-            if !file.is_dir() {
-                names.insert(normalise_archive_name(file.name()), file.name().to_owned());
+    fn new(archive: ZipArchive<Cursor<&'a [u8]>>, raw_budget: usize) -> Self {
+        let mut names = HashMap::with_capacity(archive.len());
+        for name in archive.file_names() {
+            if !name.ends_with(['/', '\\']) {
+                names.insert(normalise_archive_name(name), name.to_owned());
             }
         }
-        Ok(Self { archive, names, text_budget_remaining: text_budget })
+        Self { archive, names, text_budget_remaining: raw_budget }
     }
 
     fn first_with_extension(&self, extension: &str) -> Option<String> {
@@ -247,15 +267,15 @@ impl<'a> ArchiveReader<'a> {
             .map_err(|error| LoadError::InvalidEpub(error.to_string()))?;
         let allowed = per_file_limit.min(self.text_budget_remaining);
         if file.size() > allowed as u64 {
-            return Err(LoadError::TextTooLarge { limit: self.text_budget_remaining });
+            return Err(LoadError::TextTooLarge { limit: allowed });
         }
-        let mut bytes = Vec::with_capacity(file.size() as usize);
+        let mut bytes = Vec::with_capacity(file.size().min(64 * 1024) as usize);
         file.by_ref()
             .take(allowed.saturating_add(1) as u64)
             .read_to_end(&mut bytes)
             .map_err(|error| LoadError::InvalidEpub(error.to_string()))?;
         if bytes.len() > allowed {
-            return Err(LoadError::TextTooLarge { limit: self.text_budget_remaining });
+            return Err(LoadError::TextTooLarge { limit: allowed });
         }
         self.text_budget_remaining = self.text_budget_remaining.saturating_sub(bytes.len());
         Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
@@ -279,7 +299,7 @@ struct ManifestItem {
 }
 
 fn parse_container_path(xml: &str) -> Option<String> {
-    let document = roxmltree::Document::parse(xml).ok()?;
+    let document = roxmltree::Document::parse_with_options(xml, restricted_xml_options()).ok()?;
     let path = document
         .descendants()
         .find(|node| node.is_element() && node.tag_name().name() == "rootfile")?
@@ -288,7 +308,8 @@ fn parse_container_path(xml: &str) -> Option<String> {
 }
 
 fn parse_package(xml: &str, opf_path: &str) -> Result<Package, String> {
-    let document = roxmltree::Document::parse(xml).map_err(|error| error.to_string())?;
+    let document = roxmltree::Document::parse_with_options(xml, restricted_xml_options())
+        .map_err(|error| error.to_string())?;
     let base = archive_parent(opf_path);
     let mut metadata = DocumentMetadata::default();
     let text_of = |name: &str| {
@@ -484,6 +505,7 @@ fn assemble_document(
 fn load_without_package(
     mut archive: ArchiveReader<'_>,
     source_path: &Path,
+    text_limit: usize,
     mut warnings: Vec<LoadWarning>,
 ) -> Result<AdapterOutput, LoadError> {
     let paths = archive.html_files();
@@ -499,21 +521,29 @@ fn load_without_package(
     let title =
         source_path.file_stem().and_then(|name| name.to_str()).unwrap_or("Untitled").to_owned();
     let metadata = DocumentMetadata { title: Some(title), ..DocumentMetadata::default() };
-    let text_limit = archive.text_budget_remaining;
     let assembled = assemble_document(&mut archive, &paths, &metadata, text_limit)?;
     warnings.extend(assembled.warnings);
-    if !assembled.heading_toc.is_empty() {
+    let mut toc = assembled.heading_toc;
+    if !toc.is_empty() {
         warnings.push(LoadWarning::new(
             "epub.toc_recovered",
             "built a table of contents from headings",
         ));
+    } else {
+        toc = detect_chapter_headings(&assembled.text);
+        if !toc.is_empty() {
+            warnings.push(LoadWarning::new(
+                "epub.toc_recovered",
+                "the EPUB had no usable navigation; detected chapter headings from text",
+            ));
+        }
     }
     Ok(AdapterOutput {
         document: CanonicalDocument::new(
             assembled.text,
             metadata,
             assembled.sections,
-            assembled.heading_toc,
+            toc,
             assembled.styles,
         ),
         warnings,
@@ -565,10 +595,6 @@ fn file_stem(path: &str) -> String {
         .unwrap_or(path)
         .rsplit_once('.')
         .map_or_else(|| path.to_owned(), |(stem, _)| stem.to_owned())
-}
-
-fn collapse_whitespace(value: &str) -> String {
-    value.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn ensure_newlines(text: &mut String, count: usize) {
@@ -757,6 +783,125 @@ mod tests {
     #[test]
     fn natural_sort_orders_numeric_segments() {
         assert_eq!(natural_cmp("chapter2.xhtml", "chapter10.xhtml"), Ordering::Less);
+    }
+
+    #[test]
+    fn parses_container_and_opf_with_doctype_declarations() {
+        let bytes = make_epub(&[
+            (
+                "META-INF/container.xml",
+                r#"<?xml version="1.0"?><!DOCTYPE container><container><rootfiles><rootfile full-path="OPS/book.opf"/></rootfiles></container>"#,
+            ),
+            (
+                "OPS/book.opf",
+                r#"<?xml version="1.0"?><!DOCTYPE package><package><metadata><title>DTD Book</title></metadata><manifest><item id="two" href="2.xhtml" media-type="application/xhtml+xml"/><item id="one" href="10.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="one"/><itemref idref="two"/></spine></package>"#,
+            ),
+            ("OPS/2.xhtml", "<html><body><h1>Second</h1></body></html>"),
+            ("OPS/10.xhtml", "<html><body><h1>First</h1></body></html>"),
+        ]);
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(&bytes).unwrap();
+
+        let loaded = super::super::open_document(
+            super::super::DocumentSource::from_path(file.path()),
+            super::super::LoadOptions::default(),
+        )
+        .unwrap();
+
+        assert_eq!(loaded.document().metadata().title(), Some("DTD Book"));
+        assert_eq!(loaded.document().text(), "First\n\nSecond");
+        assert!(loaded.warnings().iter().all(|w| w.code() == "epub.toc_recovered"));
+        assert_eq!(loaded.document().toc()[0].depth(), 0);
+    }
+
+    #[test]
+    fn renders_div_breaks_double_br_sanitises_control_chars_and_deduplicates_toc() {
+        let bytes = make_epub(&[
+            (
+                "META-INF/container.xml",
+                r#"<container><rootfiles><rootfile full-path="book.opf"/></rootfiles></container>"#,
+            ),
+            (
+                "book.opf",
+                r#"<package><manifest><item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/><item id="c" href="c.xhtml" media-type="application/xhtml+xml"/></manifest><spine toc="ncx"><itemref idref="c"/></spine></package>"#,
+            ),
+            (
+                "toc.ncx",
+                r#"<ncx><navMap>
+                     <navPoint><navLabel><text>第一章 风起</text></navLabel><content src="c.xhtml#c1"/></navPoint>
+                     <navPoint><navLabel><text>第一章 风起</text></navLabel><content src="c.xhtml#c1"/></navPoint>
+                     <navPoint><navLabel><text>第一章</text></navLabel><content src="c.xhtml#c1"/></navPoint>
+                   </navMap></ncx>"#,
+            ),
+            (
+                "c.xhtml",
+                "<html><body><h1 id=\"c1\">第一章 风起</h1><div>甲</div><div>乙</div><p>一<br/><br/>二</p><pre>\t\x1b[31mok\x07</pre></body></html>",
+            ),
+        ]);
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(&bytes).unwrap();
+
+        let loaded = super::super::open_document(
+            super::super::DocumentSource::from_path(file.path()),
+            super::super::LoadOptions::default(),
+        )
+        .unwrap();
+
+        assert_eq!(loaded.document().toc().len(), 1);
+        assert!(loaded.document().text().contains("甲\n乙"));
+        assert!(loaded.document().text().contains("一\n\n二"));
+        assert!(loaded.document().text().contains("\t[31mok"));
+        assert!(!loaded.document().text().contains('\x1b'));
+    }
+
+    #[test]
+    fn br_anchor_after_trailing_spaces_before_multibyte_text_does_not_panic() {
+        let bytes = make_epub(&[
+            (
+                "META-INF/container.xml",
+                r#"<container><rootfiles><rootfile full-path="book.opf"/></rootfiles></container>"#,
+            ),
+            (
+                "book.opf",
+                r#"<package><manifest><item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/><item id="c" href="c.xhtml" media-type="application/xhtml+xml"/></manifest><spine toc="ncx"><itemref idref="c"/></spine></package>"#,
+            ),
+            (
+                "toc.ncx",
+                r#"<ncx><navMap><navPoint><navLabel><text>中文</text></navLabel><content src="c.xhtml#c"/></navPoint></navMap></ncx>"#,
+            ),
+            ("c.xhtml", r#"<html><body><pre>X  <br id="c"/>中文</pre></body></html>"#),
+        ]);
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(&bytes).unwrap();
+
+        let loaded = super::super::open_document(
+            super::super::DocumentSource::from_path(file.path()),
+            super::super::LoadOptions::default(),
+        )
+        .unwrap();
+
+        assert!(loaded.document().text().contains("X\n中文"));
+        assert_eq!(loaded.document().toc().len(), 1);
+        assert_eq!(loaded.document().toc()[0].label(), "中文");
+    }
+
+    #[test]
+    fn load_without_package_detects_plain_text_chapters_when_headings_are_absent() {
+        let bytes = make_epub(&[(
+            "text/1.xhtml",
+            "<html><body><p>第一章 起点</p><p>正文。</p></body></html>",
+        )]);
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(&bytes).unwrap();
+
+        let loaded = super::super::open_document(
+            super::super::DocumentSource::from_path(file.path()),
+            super::super::LoadOptions::default(),
+        )
+        .unwrap();
+
+        assert_eq!(loaded.document().toc().len(), 1);
+        assert_eq!(loaded.document().toc()[0].label(), "第一章 起点");
     }
 
     fn make_epub(entries: &[(&str, &str)]) -> Vec<u8> {

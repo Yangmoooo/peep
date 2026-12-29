@@ -5,7 +5,6 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use directories::UserDirs;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -17,11 +16,20 @@ use crate::search::{
     SearchAnalysis, SearchDirection, SearchError, SearchHit, SearchKind, SearchQuery, analyze,
     find_next,
 };
-use crate::state::{Bookmark, RecentBook, SavedHistory, StateStore, StateWarning, now_unix_ms};
+use crate::state::{
+    Bookmark, RecentBook, SavedHistory, StateError, StateStore, StateWarning, now_unix_ms,
+};
+#[cfg(test)]
+use crate::text_util::display_width;
+use crate::text_util::{
+    compact_home, expand_tabs_for_display, floor_char_boundary, grapheme_display_width, home_dir,
+};
 use crate::theme::ThemeChoice;
 use crate::viewport::{Viewport, VisualLine};
 
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(750);
+const SAVE_RETRY_INITIAL: Duration = Duration::from_secs(5);
+const SAVE_RETRY_MAX: Duration = Duration::from_secs(60);
 const BOOKMARK_LABEL_LIMIT: usize = 120;
 const RECENT_BOOK_LIMIT: usize = 100;
 const SEARCH_PREVIEW_LIMIT: usize = 200;
@@ -89,18 +97,24 @@ pub struct App {
     bookmarks: Vec<Bookmark>,
     recent_books: Vec<RecentBook>,
     state_warnings: Vec<StateWarning>,
+    recent_warnings: Vec<StateWarning>,
     store: StateStore,
     load_options: LoadOptions,
     load_task: Option<(u64, mpsc::Receiver<LoadTaskResult>)>,
     load_generation: u64,
     search_task: Option<(u64, mpsc::Receiver<SearchTaskResult>)>,
     search_generation: u64,
+    viewport_width: Option<usize>,
     viewport_height: usize,
     overlay_max_position: usize,
     overlay_page_rows: usize,
     overlay_list_offset: usize,
     dirty_progress: bool,
     last_move: Instant,
+    save_retry_after: Option<Instant>,
+    save_retry_delay: Duration,
+    last_save_error: Option<String>,
+    pending_save_error: Option<String>,
     should_quit: bool,
     completion: Option<CompletionState>,
 }
@@ -140,8 +154,14 @@ struct FilePickerState {
 }
 
 #[derive(Clone, Debug)]
+struct CompletionCandidate {
+    text: String,
+    cursor: usize,
+}
+
+#[derive(Clone, Debug)]
 struct CompletionState {
-    candidates: Vec<String>,
+    candidates: Vec<CompletionCandidate>,
     next: usize,
 }
 
@@ -168,18 +188,24 @@ impl App {
             bookmarks: Vec::new(),
             recent_books: Vec::new(),
             state_warnings: Vec::new(),
+            recent_warnings: Vec::new(),
             store,
             load_options: LoadOptions::default(),
             load_task: None,
             load_generation: 0,
             search_task: None,
             search_generation: 0,
+            viewport_width: None,
             viewport_height: 1,
             overlay_max_position: 0,
             overlay_page_rows: 1,
             overlay_list_offset: 0,
             dirty_progress: false,
             last_move: Instant::now(),
+            save_retry_after: None,
+            save_retry_delay: SAVE_RETRY_INITIAL,
+            last_save_error: None,
+            pending_save_error: None,
             should_quit: false,
             completion: None,
         }
@@ -233,6 +259,7 @@ impl App {
 
     pub fn start_load(&mut self, path: PathBuf) {
         self.save_progress();
+        self.pending_save_error = self.last_save_error.take();
         self.load_generation = self.load_generation.wrapping_add(1);
         let generation = self.load_generation;
         let options = self.load_options;
@@ -261,36 +288,106 @@ impl App {
         }
     }
 
-    pub fn poll_tasks(&mut self) {
-        let load_result =
-            self.load_task.as_ref().and_then(|(_, receiver)| receiver.try_recv().ok());
-        if let Some(task) = load_result {
-            self.load_task = None;
-            self.loading_path = None;
-            if task.generation == self.load_generation {
-                match task.result {
-                    Ok(loaded) => self.install_document(loaded),
-                    Err(error) => self.message = Some(error.to_string()),
+    pub fn poll_tasks(&mut self) -> bool {
+        let mut changed = false;
+        let load_poll = self.load_task.as_ref().map(|(_, receiver)| receiver.try_recv());
+        match load_poll {
+            Some(Ok(task)) => {
+                self.load_task = None;
+                self.loading_path = None;
+                changed = true;
+                if task.generation == self.load_generation {
+                    match task.result {
+                        Ok(loaded) => self.install_document(loaded),
+                        Err(error) => {
+                            self.pending_save_error = None;
+                            self.message = Some(error.to_string());
+                        }
+                    }
                 }
             }
+            Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                self.load_task = None;
+                self.loading_path = None;
+                self.message = Some("Document load failed unexpectedly".to_owned());
+                changed = true;
+            }
+            Some(Err(mpsc::TryRecvError::Empty)) | None => {}
         }
 
-        let search_result =
-            self.search_task.as_ref().and_then(|(_, receiver)| receiver.try_recv().ok());
-        if let Some(task) = search_result {
-            self.search_task = None;
-            if task.generation == self.search_generation {
-                match task.payload {
-                    SearchTaskPayload::Analyze { query, result } => {
-                        self.finish_search_analysis(query, result);
-                    }
-                    SearchTaskPayload::Step { direction, result } => {
-                        self.finish_search_step(direction, result);
+        let search_poll = self.search_task.as_ref().map(|(_, receiver)| receiver.try_recv());
+        match search_poll {
+            Some(Ok(task)) => {
+                self.search_task = None;
+                changed = true;
+                if task.generation == self.search_generation {
+                    match task.payload {
+                        SearchTaskPayload::Analyze { query, result } => {
+                            self.finish_search_analysis(query, result);
+                        }
+                        SearchTaskPayload::Step { direction, result } => {
+                            self.finish_search_step(direction, result);
+                        }
                     }
                 }
             }
+            Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                self.search_task = None;
+                self.message = Some("Search failed unexpectedly".to_owned());
+                changed = true;
+            }
+            Some(Err(mpsc::TryRecvError::Empty)) | None => {}
         }
-        self.maybe_save_progress();
+        if self.maybe_save_progress() {
+            changed = true;
+        }
+        changed
+    }
+
+    pub(crate) fn next_poll_timeout(&self, active_poll: Duration) -> Duration {
+        if self.load_task.is_some() || self.search_task.is_some() {
+            active_poll
+        } else if self.dirty_progress {
+            let remaining = self
+                .save_retry_after
+                .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|| SAVE_DEBOUNCE.saturating_sub(self.last_move.elapsed()));
+            remaining.clamp(Duration::from_millis(10), Duration::from_millis(500))
+        } else {
+            Duration::from_millis(500)
+        }
+    }
+
+    pub(crate) fn handle_paste(&mut self, text: &str) -> bool {
+        let sanitised =
+            text.chars().filter(|character| !character.is_control()).collect::<String>();
+        if sanitised.is_empty() {
+            return false;
+        }
+        match self.input_mode {
+            InputMode::Command | InputMode::Search => {
+                self.completion = None;
+                let cursor = self.input_cursor.min(self.input.len());
+                self.input.insert_str(cursor, &sanitised);
+                self.input_cursor = cursor + sanitised.len();
+                true
+            }
+            InputMode::Filter => {
+                if let Some(mut overlay) = self.overlay.take() {
+                    let mut query = overlay
+                        .filter
+                        .as_ref()
+                        .map_or_else(String::new, |filter| filter.query().into());
+                    query.push_str(&sanitised);
+                    self.update_overlay_filter(&mut overlay, query);
+                    self.overlay = Some(overlay);
+                    true
+                } else {
+                    false
+                }
+            }
+            InputMode::Normal => false,
+        }
     }
 
     pub fn handle_key(&mut self, event: KeyEvent) {
@@ -325,6 +422,8 @@ impl App {
     }
 
     pub fn visible_lines(&mut self, width: usize, height: usize) -> Vec<VisualLine> {
+        let width = width.max(1);
+        self.viewport_width = Some(width);
         self.viewport_height = height.max(1);
         let Some(loaded) = self.loaded.as_ref() else {
             return Vec::new();
@@ -332,7 +431,7 @@ impl App {
         let Some(viewport) = self.viewport.as_mut() else {
             return Vec::new();
         };
-        viewport.set_width(width.max(1));
+        viewport.set_width(width);
         viewport.visible_lines(loaded.document().text(), height)
     }
 
@@ -389,6 +488,18 @@ impl App {
                 .as_ref()
                 .and_then(|overlay| overlay.filter.as_ref())
                 .map_or(0, |filter| UnicodeWidthStr::width(filter.query())),
+            InputMode::Normal => 0,
+        }
+    }
+
+    pub(crate) fn composer_cursor_byte(&self) -> usize {
+        match self.input_mode {
+            InputMode::Command | InputMode::Search => self.input_cursor.min(self.input.len()),
+            InputMode::Filter => self
+                .overlay
+                .as_ref()
+                .and_then(|overlay| overlay.filter.as_ref())
+                .map_or(0, |filter| filter.query().len()),
             InputMode::Normal => 0,
         }
     }
@@ -550,20 +661,30 @@ impl App {
         }
     }
 
+    pub(crate) fn overlay_list_entries(
+        &self,
+        max_width: usize,
+    ) -> Vec<(String, Option<Range<usize>>)> {
+        let Some(overlay) = &self.overlay else {
+            return Vec::new();
+        };
+        if overlay.kind == OverlayKind::SearchResults {
+            let entries = self.search_result_entries(max_width);
+            if !entries.is_empty() {
+                return entries;
+            }
+            return vec![("No search results".to_owned(), None)];
+        }
+        self.overlay_items().into_iter().map(|item| (item, None)).collect()
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn overlay_item_emphasis(&self, index: usize) -> Option<Range<usize>> {
         let overlay = self.overlay.as_ref()?;
         if overlay.kind != OverlayKind::SearchResults {
             return None;
         }
-        let loaded = self.loaded.as_ref()?;
-        let session = self.search_session.as_ref()?;
-        let hit = session.previews.get(index)?;
-        let prefix = format!("{}/{}  ", hit.ordinal.saturating_add(1), session.total);
-        let context = search_context(loaded.document().text(), &hit.range, SEARCH_CONTEXT_WIDTH);
-        Some(
-            prefix.len().saturating_add(context.emphasis.start)
-                ..prefix.len().saturating_add(context.emphasis.end),
-        )
+        self.search_result_entries(SEARCH_CONTEXT_WIDTH).into_iter().nth(index).and_then(|(_, e)| e)
     }
 
     pub fn shutdown(&mut self) { self.save_progress(); }
@@ -575,15 +696,20 @@ impl App {
             .bookmarks
             .into_iter()
             .map(|mut bookmark| {
-                bookmark.position = floor_char_boundary(
-                    loaded.document().text(),
-                    bookmark.position.min(loaded.document().text().len()),
-                );
+                bookmark.position =
+                    floor_char_boundary(loaded.document().text(), bookmark.position);
                 bookmark
             })
             .collect();
         self.bookmarks.sort_by_key(|bookmark| (bookmark.position, bookmark.created_unix_ms));
-        self.bookmarks.dedup_by_key(|bookmark| bookmark.position);
+        self.bookmarks.dedup_by(|next, current| {
+            if next.position == current.position {
+                *current = next.clone();
+                true
+            } else {
+                false
+            }
+        });
         self.state_warnings = saved.warnings;
         if let Err(error) = self.store.save_last_opened(loaded.path()) {
             self.message = Some(error.to_string());
@@ -599,18 +725,31 @@ impl App {
                 if warning_count == 1 { "" } else { "s" }
             ));
         }
+        if let Some(save_error) = self.pending_save_error.take() {
+            let notice = format!("Previous progress was not saved: {save_error}");
+            self.message = Some(match self.message.take() {
+                Some(existing) => format!("{notice}; {existing}"),
+                None => notice,
+            });
+        }
         let mut viewport = Viewport::new(loaded.document().text(), position);
-        viewport.set_width(80);
-        viewport.goto_byte(loaded.document().text(), position);
+        if let Some(width) = self.viewport_width {
+            viewport.set_width(width);
+        }
         self.loaded = Some(Arc::new(loaded));
         self.viewport = Some(viewport);
         self.current_match = None;
+        self.search_generation = self.search_generation.wrapping_add(1);
+        self.search_task = None;
         self.search_session = None;
         self.recent_books.clear();
         // Persist even a freshly opened book at position zero. Besides resume
         // state, this records the fingerprint used to recognise a later move.
         self.dirty_progress = true;
         self.last_move = Instant::now();
+        self.save_retry_after = None;
+        self.save_retry_delay = SAVE_RETRY_INITIAL;
+        self.last_save_error = None;
     }
 
     fn handle_normal_key(&mut self, event: KeyEvent) {
@@ -747,8 +886,8 @@ impl App {
             && !completion.candidates.is_empty()
         {
             let index = completion.next % completion.candidates.len();
-            self.input = completion.candidates[index].clone();
-            self.input_cursor = self.input.len();
+            self.input = completion.candidates[index].text.clone();
+            self.input_cursor = completion.candidates[index].cursor;
             completion.next = index.saturating_add(1);
             self.completion = Some(completion);
             return;
@@ -756,9 +895,11 @@ impl App {
 
         let candidates = completion_candidates(&self.input, self.input_cursor, &self.cwd);
         if let Some(first) = candidates.first() {
-            self.input = first.clone();
-            self.input_cursor = self.input.len();
-            self.completion = if candidates.len() == 1 && input_ends_with_separator(&self.input) {
+            self.input = first.text.clone();
+            self.input_cursor = first.cursor;
+            self.completion = if candidates.len() == 1
+                && input_ends_with_separator(&self.input[..self.input_cursor])
+            {
                 None
             } else {
                 Some(CompletionState { candidates, next: 1 })
@@ -1050,7 +1191,7 @@ impl App {
                 let recent = self.store.recent_books(RECENT_BOOK_LIMIT);
                 let warning_count = recent.warnings.len();
                 self.recent_books = recent.books;
-                self.state_warnings.extend(recent.warnings);
+                self.recent_warnings = recent.warnings;
                 if warning_count > 0 {
                     self.message = Some(format!(
                         "Skipped {warning_count} unreadable recent state record{}",
@@ -1402,10 +1543,19 @@ impl App {
         self.bookmarks
             .iter()
             .map(|bookmark| {
-                let position = floor_char_boundary(text, bookmark.position.min(text.len()));
-                current_chars += text[current_byte..position].chars().count();
-                current_byte = position;
-                let percent = current_chars as f64 * 100.0 / total_chars as f64;
+                let position = floor_char_boundary(text, bookmark.position);
+                let chars = if let Some(viewport) = self.viewport.as_ref() {
+                    viewport.char_at_byte(text, position)
+                } else {
+                    if position >= current_byte {
+                        current_chars += text[current_byte..position].chars().count();
+                    } else {
+                        current_chars = text[..position].chars().count();
+                    }
+                    current_byte = position;
+                    current_chars
+                };
+                let percent = chars as f64 * 100.0 / total_chars as f64;
                 let label = bookmark
                     .label
                     .clone()
@@ -1427,7 +1577,7 @@ impl App {
                     || book.path.display().to_string(),
                     |name| name.to_string_lossy().into_owned(),
                 );
-                let parent = book.path.parent().map_or_else(String::new, compact_path);
+                let parent = book.path.parent().map_or_else(String::new, compact_home);
                 let age = relative_age(now.saturating_sub(book.updated_unix_ms));
                 if parent.is_empty() {
                     format!("{name} · {age}")
@@ -1439,6 +1589,10 @@ impl App {
     }
 
     fn search_result_items(&self) -> Vec<String> {
+        self.search_result_entries(SEARCH_CONTEXT_WIDTH).into_iter().map(|(text, _)| text).collect()
+    }
+
+    fn search_result_entries(&self, max_width: usize) -> Vec<(String, Option<Range<usize>>)> {
         let (Some(loaded), Some(session)) = (self.loaded.as_ref(), self.search_session.as_ref())
         else {
             return Vec::new();
@@ -1446,17 +1600,18 @@ impl App {
         if session.previews.is_empty() {
             return Vec::new();
         }
+        let text = loaded.document().text();
         session
             .previews
             .iter()
             .map(|hit| {
-                format!(
-                    "{}/{}  {}",
-                    hit.ordinal.saturating_add(1),
-                    session.total,
-                    search_context(loaded.document().text(), &hit.range, SEARCH_CONTEXT_WIDTH,)
-                        .text
-                )
+                let prefix = search_result_prefix(hit.ordinal, session.total, max_width);
+                let prefix_width = UnicodeWidthStr::width(prefix.as_str());
+                let context_width = max_width.saturating_sub(prefix_width).max(1);
+                let context = search_context(text, &hit.range, context_width);
+                let emphasis = prefix.len().saturating_add(context.emphasis.start)
+                    ..prefix.len().saturating_add(context.emphasis.end);
+                (format!("{prefix}{}", context.text), Some(emphasis))
             })
             .collect()
     }
@@ -1481,53 +1636,75 @@ impl App {
         for warning in loaded.warnings() {
             lines.push(format!("Warning [{}]: {}", warning.code(), warning.message()));
         }
-        for warning in &self.state_warnings {
+        for warning in self.state_warnings.iter().chain(&self.recent_warnings) {
             lines.push(format!("State warning [{}]: {}", warning.code(), warning.message()));
         }
         lines
     }
 
     fn resolve_path(&self, raw: &str) -> PathBuf {
-        let raw = unquote(raw.trim());
-        let path = if raw == "~" || raw.starts_with("~/") || raw.starts_with("~\\") {
-            UserDirs::new()
-                .map(|directories| {
-                    if raw.len() == 1 {
-                        directories.home_dir().to_path_buf()
-                    } else {
-                        directories.home_dir().join(&raw[2..])
-                    }
-                })
-                .unwrap_or_else(|| PathBuf::from(raw))
-        } else {
-            PathBuf::from(raw)
-        };
-        if path.is_absolute() { path } else { self.cwd.join(path) }
+        resolve_user_path(unquote(raw.trim()), &self.cwd)
     }
 
     fn mark_moved(&mut self) {
         self.dirty_progress = true;
         self.last_move = Instant::now();
+        self.save_retry_after = None;
+        self.save_retry_delay = SAVE_RETRY_INITIAL;
     }
 
-    fn maybe_save_progress(&mut self) {
-        if self.dirty_progress && self.last_move.elapsed() >= SAVE_DEBOUNCE {
-            self.save_progress();
-        }
-    }
-
-    fn save_progress(&mut self) {
+    fn maybe_save_progress(&mut self) -> bool {
         if !self.dirty_progress {
-            return;
+            return false;
+        }
+        if let Some(retry_after) = self.save_retry_after {
+            if Instant::now() < retry_after {
+                return false;
+            }
+        } else if self.last_move.elapsed() < SAVE_DEBOUNCE {
+            return false;
+        }
+        self.save_progress()
+    }
+
+    fn save_progress(&mut self) -> bool {
+        if !self.dirty_progress {
+            return false;
         }
         let (Some(loaded), Some(viewport)) = (self.loaded.as_ref(), self.viewport.as_ref()) else {
-            return;
+            return false;
         };
         match self.store.save_progress(loaded.path(), loaded.fingerprint(), viewport.anchor()) {
-            Ok(()) => self.dirty_progress = false,
-            Err(error) => {
+            Ok(()) => {
+                self.dirty_progress = false;
+                self.save_retry_after = None;
+                self.save_retry_delay = SAVE_RETRY_INITIAL;
+                let cleared_error = self
+                    .last_save_error
+                    .take()
+                    .is_some_and(|error| self.message.as_deref() == Some(error.as_str()));
+                if cleared_error {
+                    self.message = None;
+                }
+                cleared_error
+            }
+            Err(error @ StateError::NewerSchema { .. }) => {
+                self.dirty_progress = false;
+                self.save_retry_after = None;
+                self.last_save_error = None;
                 self.message = Some(error.to_string());
-                self.last_move = Instant::now();
+                true
+            }
+            Err(error) => {
+                let first_failure = self.save_retry_after.is_none();
+                if first_failure {
+                    let message = error.to_string();
+                    self.message = Some(message.clone());
+                    self.last_save_error = Some(message);
+                }
+                self.save_retry_after = Some(Instant::now() + self.save_retry_delay);
+                self.save_retry_delay = self.save_retry_delay.saturating_mul(2).min(SAVE_RETRY_MAX);
+                first_failure
             }
         }
     }
@@ -1580,7 +1757,7 @@ const COMMAND_COMPLETIONS: &[&str] = &[
     "goto",
 ];
 
-fn completion_candidates(input: &str, cursor: usize, cwd: &Path) -> Vec<String> {
+fn completion_candidates(input: &str, cursor: usize, cwd: &Path) -> Vec<CompletionCandidate> {
     let cursor = cursor.min(input.len());
     if !input.is_char_boundary(cursor) {
         return Vec::new();
@@ -1591,7 +1768,11 @@ fn completion_candidates(input: &str, cursor: usize, cwd: &Path) -> Vec<String> 
         return COMMAND_COMPLETIONS
             .iter()
             .filter(|command| command.starts_with(&prefix))
-            .map(|command| (*command).to_owned())
+            .map(|command| {
+                let mut text = input.to_owned();
+                text.replace_range(0..cursor, command);
+                CompletionCandidate { text, cursor: command.len() }
+            })
             .collect();
     };
     let command = before[..command_end].to_ascii_lowercase();
@@ -1606,26 +1787,50 @@ fn completion_candidates(input: &str, cursor: usize, cwd: &Path) -> Vec<String> 
         return Vec::new();
     }
     let raw_path = &before[argument_start..];
+    let quote = raw_path.chars().next().filter(|character| *character == '\'' || *character == '"');
+    let replace_end = if let Some(quote) = quote
+        && input[cursor..].starts_with(quote)
+    {
+        cursor + quote.len_utf8()
+    } else {
+        cursor
+    };
     complete_path_candidates(raw_path, cwd)
         .into_iter()
         .map(|replacement| {
-            let mut candidate = input.to_owned();
-            candidate.replace_range(argument_start..cursor, &replacement);
-            candidate
+            let keep_inside_quote = quote.is_some_and(|quote| {
+                replacement.strip_suffix(quote).is_some_and(|inner| inner.ends_with(['/', '\\']))
+            });
+            let cursor_offset = if keep_inside_quote {
+                replacement.len().saturating_sub(quote.map_or(0, char::len_utf8))
+            } else {
+                replacement.len()
+            };
+            let new_cursor = argument_start + cursor_offset;
+            let mut text = input.to_owned();
+            text.replace_range(argument_start..replace_end, &replacement);
+            CompletionCandidate { text, cursor: new_cursor }
         })
         .collect()
 }
 
 fn complete_path_candidates(raw: &str, cwd: &Path) -> Vec<String> {
     let quote = raw.chars().next().filter(|character| *character == '\'' || *character == '"');
-    let unquoted = quote.map_or(raw, |quote| &raw[quote.len_utf8()..]);
+    let unquoted = quote.map_or(raw, |quote| {
+        let after = &raw[quote.len_utf8()..];
+        after.strip_suffix(quote).unwrap_or(after)
+    });
+    if unquoted == "~" {
+        let expanded = format!("~{}", std::path::MAIN_SEPARATOR);
+        return vec![quote.map_or(expanded.clone(), |q| format!("{q}{expanded}{q}"))];
+    }
     let separator = unquoted
         .char_indices()
         .rev()
         .find(|(_, character)| *character == '/' || *character == '\\');
     let (base, fragment) = separator
         .map_or(("", unquoted), |(offset, _)| (&unquoted[..=offset], &unquoted[offset + 1..]));
-    let directory = resolve_completion_path(base, cwd);
+    let directory = resolve_user_path(base, cwd);
     let Ok((_, entries)) = read_directory(&directory) else {
         return Vec::new();
     };
@@ -1642,21 +1847,15 @@ fn complete_path_candidates(raw: &str, cwd: &Path) -> Vec<String> {
             if entry.is_directory {
                 replacement.push(separator);
             }
-            quote.map_or_else(|| replacement.clone(), |quote| format!("{quote}{replacement}"))
+            quote.map_or_else(|| replacement.clone(), |q| format!("{q}{replacement}{q}"))
         })
         .collect()
 }
 
-fn resolve_completion_path(raw: &str, cwd: &Path) -> PathBuf {
+fn resolve_user_path(raw: &str, cwd: &Path) -> PathBuf {
     let path = if raw == "~" || raw.starts_with("~/") || raw.starts_with("~\\") {
-        UserDirs::new()
-            .map(|directories| {
-                if raw.len() == 1 {
-                    directories.home_dir().to_path_buf()
-                } else {
-                    directories.home_dir().join(&raw[2..])
-                }
-            })
+        home_dir()
+            .map(|home| if raw.len() == 1 { home.to_path_buf() } else { home.join(&raw[2..]) })
             .unwrap_or_else(|| PathBuf::from(raw))
     } else {
         PathBuf::from(raw)
@@ -1672,13 +1871,17 @@ fn path_name_matches(name: &str, fragment: &str) -> bool {
     }
 }
 
-fn input_ends_with_separator(input: &str) -> bool { input.trim_end().ends_with(['/', '\\']) }
+fn input_ends_with_separator(input: &str) -> bool {
+    let trimmed = input.trim_end();
+    let trimmed = trimmed.strip_suffix(['"', '\'']).unwrap_or(trimmed);
+    trimmed.ends_with(['/', '\\'])
+}
 
 fn parse_command(raw: &str) -> Result<Command, String> {
     let raw = raw.trim();
     let (name, arguments) =
         raw.split_once(char::is_whitespace).map_or((raw, ""), |(name, rest)| (name, rest.trim()));
-    match name {
+    match name.to_ascii_lowercase().as_str() {
         "e" | "open" if !arguments.is_empty() => Ok(Command::Open(arguments.to_owned())),
         "e" | "open" => Err("Usage: :e <path>".to_owned()),
         "q" | "quit" => Ok(Command::Quit),
@@ -1741,13 +1944,6 @@ fn filtered_overlay_title(name: &str, selected: usize, matches: usize, total: us
     format!("{name} · {current}/{matches} matches · {total} total")
 }
 
-fn floor_char_boundary(text: &str, mut offset: usize) -> usize {
-    while offset > 0 && !text.is_char_boundary(offset) {
-        offset -= 1;
-    }
-    offset
-}
-
 fn bookmark_fallback_label(loaded: &LoadedDocument, position: usize) -> String {
     if let Some(entry) =
         loaded.document().toc().iter().rev().find(|entry| entry.offset() <= position)
@@ -1764,19 +1960,6 @@ fn bookmark_fallback_label(loaded: &LoadedDocument, position: usize) -> String {
     let mut characters = line.chars();
     let preview = characters.by_ref().take(40).collect::<String>();
     if characters.next().is_some() { format!("{preview}…") } else { preview }
-}
-
-fn compact_path(path: &Path) -> String {
-    if let Some(home) = UserDirs::new().map(|directories| directories.home_dir().to_path_buf())
-        && let Ok(relative) = path.strip_prefix(home)
-    {
-        return if relative.as_os_str().is_empty() {
-            "~".to_owned()
-        } else {
-            format!("~/{}", relative.display())
-        };
-    }
-    path.display().to_string()
 }
 
 fn relative_age(milliseconds: u128) -> String {
@@ -1815,34 +1998,111 @@ fn insert_search_preview(previews: &mut Vec<SearchHit>, hit: SearchHit, limit: u
     }
 }
 
+fn search_result_prefix(ordinal: usize, total: usize, max_width: usize) -> String {
+    let number = ordinal.saturating_add(1);
+    let full = format!("{number}/{total}  ");
+    if max_width >= UnicodeWidthStr::width(full.as_str()) + 8 {
+        return full;
+    }
+    let compact = format!("{number} ");
+    if max_width >= UnicodeWidthStr::width(compact.as_str()) + 6 {
+        return compact;
+    }
+    String::new()
+}
+
 fn search_context(text: &str, range: &Range<usize>, width: usize) -> SearchContext {
-    let start = floor_char_boundary(text, range.start.min(text.len()));
-    let raw_end = floor_char_boundary(text, range.end.min(text.len()));
+    let start = floor_char_boundary(text, range.start);
+    let raw_end = floor_char_boundary(text, range.end);
     let line_start = text[..start].rfind('\n').map_or(0, |offset| offset + 1);
     let line_end = text[start..].find('\n').map_or(text.len(), |offset| start + offset);
     let end = raw_end.max(start).min(line_end);
-    let side = width.saturating_sub(8) / 2;
+
+    let matched_budget = width.max(1);
+    let (matched, matched_width, _) = bounded_prefix(&text[start..end], matched_budget, true);
+    let remaining = width.saturating_sub(matched_width);
+
     let before_full = &text[line_start..start];
-    let before_chars = before_full.chars().count();
-    let mut before = before_full.chars().rev().take(side).collect::<Vec<_>>();
-    before.reverse();
-    let before = before.into_iter().collect::<String>();
-    let matched = text[start..end].chars().take(width / 2).collect::<String>();
     let after_full = &text[end..line_end];
-    let after = after_full.chars().take(side).collect::<String>();
-    let mut text = String::new();
-    if before_chars > side {
-        text.push('…');
+    let (_, after_probe_width, after_exceeds_remaining) =
+        bounded_prefix(after_full, remaining, false);
+
+    let before_target = if after_exceeds_remaining {
+        remaining / 2
+    } else {
+        (remaining / 2).max(remaining.saturating_sub(after_probe_width))
+    };
+    let (before, before_used, before_truncated) = {
+        let (fit, fit_width, truncated) = bounded_suffix(before_full, before_target);
+        if !truncated {
+            (fit, fit_width, false)
+        } else if before_target == 0 {
+            ("", 0, false)
+        } else {
+            let (trimmed, trimmed_width, _) =
+                bounded_suffix(before_full, before_target.saturating_sub(1));
+            (trimmed, trimmed_width + 1, true)
+        }
+    };
+
+    let after_target = remaining.saturating_sub(before_used);
+    let (after, after_truncated) = {
+        let (fit, _, truncated) = bounded_prefix(after_full, after_target, false);
+        if !truncated {
+            (fit, false)
+        } else if after_target == 0 {
+            ("", false)
+        } else {
+            let (trimmed, ..) = bounded_prefix(after_full, after_target.saturating_sub(1), false);
+            (trimmed, true)
+        }
+    };
+
+    let mut result = String::new();
+    if before_truncated {
+        result.push('…');
     }
-    text.push_str(&before);
-    let emphasis_start = text.len();
-    text.push_str(&matched);
-    let emphasis_end = text.len();
-    text.push_str(&after);
-    if after_full.chars().count() > side {
-        text.push('…');
+    result.push_str(&expand_tabs_for_display(before));
+    let emphasis_start = result.len();
+    result.push_str(&expand_tabs_for_display(matched));
+    let emphasis_end = result.len();
+    result.push_str(&expand_tabs_for_display(after));
+    if after_truncated {
+        result.push('…');
     }
-    SearchContext { text, emphasis: emphasis_start..emphasis_end }
+    SearchContext { text: result, emphasis: emphasis_start..emphasis_end }
+}
+
+fn bounded_prefix(
+    value: &str,
+    max_width: usize,
+    allow_first_overflow: bool,
+) -> (&str, usize, bool) {
+    let mut used = 0_usize;
+    let mut end = 0_usize;
+    for (offset, grapheme) in value.grapheme_indices(true) {
+        let width = grapheme_display_width(grapheme);
+        if used + width > max_width && (!allow_first_overflow || used > 0) {
+            return (&value[..end], used, true);
+        }
+        used += width;
+        end = offset + grapheme.len();
+    }
+    (&value[..end], used, false)
+}
+
+fn bounded_suffix(value: &str, max_width: usize) -> (&str, usize, bool) {
+    let mut used = 0_usize;
+    let mut start = value.len();
+    for (offset, grapheme) in value.grapheme_indices(true).rev() {
+        let width = grapheme_display_width(grapheme);
+        if used + width > max_width {
+            return (&value[start..], used, true);
+        }
+        used += width;
+        start = offset;
+    }
+    (&value[start..], used, false)
 }
 
 #[cfg(test)]
@@ -2448,5 +2708,290 @@ mod tests {
         let fingerprint = app.document().unwrap().fingerprint().to_owned();
         app.shutdown();
         assert_eq!(store.load_book(&book, &fingerprint).position, 0);
+    }
+
+    #[test]
+    fn quoted_and_uppercase_command_completions_execute_cleanly() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::write(directory.path().join("my book.txt"), "hello").unwrap();
+        fs::create_dir(directory.path().join("my dir")).unwrap();
+        fs::write(directory.path().join("my dir/inside.txt"), "inside").unwrap();
+        let store = StateStore::at(directory.path().join("state")).unwrap();
+        let mut app = App::new(directory.path().to_path_buf(), store);
+
+        app.handle_key(KeyEvent::new(KeyCode::Char(':'), KeyModifiers::NONE));
+        for character in r#"e "my b"#.chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.input(), r#"e "my book.txt""#);
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while app.document().is_none() && Instant::now() < deadline {
+            app.poll_tasks();
+            thread::yield_now();
+        }
+        assert_eq!(app.document().unwrap().document().text(), "hello");
+
+        // Case-insensitive command execution matches completion
+        app.execute_command("TOC");
+        assert_eq!(app.message.as_deref(), Some("This document has no table of contents"));
+
+        // Quoted directory completion can descend on the next Tab
+        app.handle_key(KeyEvent::new(KeyCode::Char(':'), KeyModifiers::NONE));
+        for character in r#"E "my d"#.chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        let expected_dir = format!(r#"E "my dir{}""#, std::path::MAIN_SEPARATOR);
+        assert_eq!(app.input(), expected_dir);
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        let expected_inside = format!(r#"E "my dir{}inside.txt""#, std::path::MAIN_SEPARATOR);
+        assert_eq!(app.input(), expected_inside);
+    }
+
+    #[test]
+    fn recent_warnings_do_not_accumulate_across_repeated_invocations() {
+        let directory = tempfile::tempdir().unwrap();
+        let book = directory.path().join("book.txt");
+        fs::write(&book, "hello").unwrap();
+        let store = StateStore::at(directory.path().join("state")).unwrap();
+        fs::write(directory.path().join("state/books/corrupt.json"), "not json").unwrap();
+        let loaded =
+            open_document(DocumentSource::from_path(book), LoadOptions::default()).unwrap();
+        let mut app = App::new(directory.path().to_path_buf(), store);
+        app.install_document(loaded);
+
+        for _ in 0..3 {
+            app.execute_command("recent");
+            app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        }
+        app.execute_command("info");
+        let warnings =
+            app.overlay_items().into_iter().filter(|line| line.contains("State warning")).count();
+        assert_eq!(warnings, 1);
+    }
+
+    #[test]
+    fn install_document_preserves_resumed_position_for_non_80_column_terminals() {
+        let directory = tempfile::tempdir().unwrap();
+        let book = directory.path().join("long.txt");
+        let text = "a".repeat(2500);
+        fs::write(&book, &text).unwrap();
+        let store = StateStore::at(directory.path().join("state")).unwrap();
+        let loaded =
+            open_document(DocumentSource::from_path(&book), LoadOptions::default()).unwrap();
+        store.save_progress(loaded.path(), loaded.fingerprint(), 100).unwrap();
+
+        let mut app = App::new(directory.path().to_path_buf(), store);
+        app.install_document(loaded);
+        let lines = app.visible_lines(100, 10);
+        assert_eq!(lines[0].range().start, 100);
+    }
+
+    #[test]
+    fn cjk_search_context_stays_within_terminal_display_width() {
+        let text = format!("{}目标词{}", "汉".repeat(40), "字".repeat(40));
+        let start = text.find("目标词").unwrap();
+        let end = start + "目标词".len();
+        let context = search_context(&text, &(start..end), 60);
+        assert!(UnicodeWidthStr::width(context.text.as_str()) <= 60);
+        assert_eq!(&context.text[context.emphasis], "目标词");
+    }
+
+    #[test]
+    fn paste_sanitises_control_chars_and_updates_input_or_filter() {
+        let (_directory, mut app) = app_with_text("第一章 风起\n正文。\n第二章 云涌\n");
+        app.handle_key(KeyEvent::new(KeyCode::Char(':'), KeyModifiers::NONE));
+        assert!(app.handle_paste("to\x1bc\n"));
+        assert_eq!(app.input(), "toc");
+
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+        assert!(app.handle_paste("云涌\r\n"));
+        assert_eq!(app.overlay_items(), ["第二章 云涌"]);
+    }
+
+    #[test]
+    fn quoted_completion_before_closing_quote_does_not_duplicate_quote() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::write(directory.path().join("my book.txt"), "hello").unwrap();
+        let store = StateStore::at(directory.path().join("state")).unwrap();
+        let mut app = App::new(directory.path().to_path_buf(), store);
+
+        app.handle_key(KeyEvent::new(KeyCode::Char(':'), KeyModifiers::NONE));
+        for character in r#"e "my b""#.chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.input(), r#"e "my book.txt""#);
+    }
+
+    #[test]
+    fn disconnected_background_tasks_clear_state_and_report_error() {
+        let (_directory, mut app) = app_with_text("hello");
+        let (load_tx, load_rx) = mpsc::channel();
+        drop(load_tx);
+        app.load_task = Some((1, load_rx));
+        app.loading_path = Some(PathBuf::from("book.txt"));
+        assert!(app.poll_tasks());
+        assert!(app.load_task.is_none());
+        assert!(app.loading_path.is_none());
+        assert!(app.message.as_deref().is_some_and(|message| message.contains("failed")));
+
+        let (search_tx, search_rx) = mpsc::channel();
+        drop(search_tx);
+        app.search_task = Some((1, search_rx));
+        assert!(app.poll_tasks());
+        assert!(app.search_task.is_none());
+        assert!(app.message.as_deref().is_some_and(|message| message.contains("failed")));
+    }
+
+    #[test]
+    fn transient_progress_save_failure_retries_on_shutdown_while_newer_schema_stops() {
+        let directory = tempfile::tempdir().unwrap();
+        let book = directory.path().join("book.txt");
+        fs::write(&book, "line1\nline2\nline3\n").unwrap();
+        let state_root = directory.path().join("state");
+        let store = StateStore::at(&state_root).unwrap();
+        let loaded =
+            open_document(DocumentSource::from_path(&book), LoadOptions::default()).unwrap();
+        let path = loaded.path().to_path_buf();
+        let fingerprint = loaded.fingerprint().to_owned();
+        let mut app = App::new(directory.path().to_path_buf(), store.clone());
+        app.install_document(loaded);
+        app.goto_byte(6);
+
+        // Simulate a transient write error by blocking the `books` directory
+        // with a regular file.
+        let books_dir = state_root.join("books");
+        fs::remove_dir_all(&books_dir).unwrap();
+        fs::write(&books_dir, "blocker").unwrap();
+        assert!(app.save_progress());
+        assert!(app.dirty_progress);
+        assert!(app.save_retry_after.is_some());
+
+        // Clear the transient error; retry/shutdown must persist pending
+        // progress and clear the stale save error message.
+        fs::remove_file(&books_dir).unwrap();
+        fs::create_dir_all(&books_dir).unwrap();
+        assert!(app.save_progress());
+        assert!(!app.dirty_progress);
+        assert!(app.message.is_none());
+        assert_eq!(store.load_book(&path, &fingerprint).position, 6);
+
+        // Permanent NewerSchema protection must stop retrying.
+        let record_path = fs::read_dir(&books_dir).unwrap().next().unwrap().unwrap().path();
+        fs::write(&record_path, r#"{"schema":99}"#).unwrap();
+        app.goto_byte(12);
+        assert!(app.save_progress());
+        assert!(!app.dirty_progress);
+    }
+
+    #[test]
+    fn installing_a_new_document_invalidates_searches_started_during_load() {
+        let directory = tempfile::tempdir().unwrap();
+        let first = directory.path().join("first.txt");
+        let second = directory.path().join("second.txt");
+        fs::write(&first, "abcdef").unwrap();
+        fs::write(&second, "中文内容").unwrap();
+        let store = StateStore::at(directory.path().join("state")).unwrap();
+        let first_doc =
+            open_document(DocumentSource::from_path(&first), LoadOptions::default()).unwrap();
+        let second_doc =
+            open_document(DocumentSource::from_path(&second), LoadOptions::default()).unwrap();
+        let mut app = App::new(directory.path().to_path_buf(), store);
+        app.install_document(first_doc);
+
+        // Simulate a search against `first` that returns after `second` is
+        // installed (byte range 1..2 is inside a 3-byte UTF-8 char of
+        // `second`).
+        let stale_generation = app.search_generation.wrapping_add(1);
+        app.search_generation = stale_generation;
+        let (tx, rx) = mpsc::channel();
+        tx.send(SearchTaskResult {
+            generation: stale_generation,
+            payload: SearchTaskPayload::Analyze {
+                query: SearchQuery::new(SearchKind::ExactLiteral, "b"),
+                result: Ok(SearchAnalysis {
+                    current: Some(SearchHit { range: 1..2, ordinal: 0 }),
+                    total: 1,
+                    previews: vec![SearchHit { range: 1..2, ordinal: 0 }],
+                }),
+            },
+        })
+        .unwrap();
+        app.search_task = Some((stale_generation, rx));
+
+        app.install_document(second_doc);
+        assert!(app.search_task.is_none());
+        assert!(app.current_match().is_none());
+        assert_ne!(app.search_generation, stale_generation);
+    }
+
+    #[test]
+    fn quoted_directory_completion_keeps_cursor_inside_closing_quote() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::create_dir(directory.path().join("my dir")).unwrap();
+        fs::write(directory.path().join("my dir/inside.txt"), "inside").unwrap();
+        let store = StateStore::at(directory.path().join("state")).unwrap();
+        let mut app = App::new(directory.path().to_path_buf(), store);
+
+        app.handle_key(KeyEvent::new(KeyCode::Char(':'), KeyModifiers::NONE));
+        for character in r#"e "my d"#.chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE));
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        for character in "in".chars() {
+            app.handle_key(KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE));
+        }
+        let expected_typing = format!(r#"e "my dir{}in""#, std::path::MAIN_SEPARATOR);
+        assert_eq!(app.input(), expected_typing);
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        let expected_done = format!(r#"e "my dir{}inside.txt""#, std::path::MAIN_SEPARATOR);
+        assert_eq!(app.input(), expected_done);
+    }
+
+    #[test]
+    fn narrow_search_context_preserves_full_match_when_width_allows() {
+        let text = "前目标关键词后";
+        let start = text.find("目标关键词").unwrap();
+        let end = start + "目标关键词".len();
+        let context = search_context(text, &(start..end), 10);
+        assert_eq!(&context.text[context.emphasis], "目标关键词");
+        assert!(display_width(&context.text) <= 10);
+    }
+
+    #[test]
+    fn switching_books_surfaces_previous_progress_save_failure() {
+        let directory = tempfile::tempdir().unwrap();
+        let first = directory.path().join("first.txt");
+        let second = directory.path().join("second.txt");
+        fs::write(&first, "line1\nline2\n").unwrap();
+        fs::write(&second, "other book").unwrap();
+        let state_root = directory.path().join("state");
+        let store = StateStore::at(&state_root).unwrap();
+        let first_doc =
+            open_document(DocumentSource::from_path(&first), LoadOptions::default()).unwrap();
+        let mut app = App::new(directory.path().to_path_buf(), store);
+        app.install_document(first_doc);
+        app.goto_byte(6);
+
+        let books_dir = state_root.join("books");
+        fs::remove_dir_all(&books_dir).unwrap();
+        fs::write(&books_dir, "blocker").unwrap();
+
+        app.start_load(second);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while app.loading_path.is_some() && Instant::now() < deadline {
+            app.poll_tasks();
+            thread::yield_now();
+        }
+        assert!(
+            app.message
+                .as_deref()
+                .is_some_and(|message| message.contains("Previous progress was not saved"))
+        );
     }
 }

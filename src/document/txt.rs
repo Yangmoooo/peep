@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use encoding_rs::GBK;
+use encoding_rs::GB18030;
 
 use super::{
     AdapterInput, AdapterOutput, DocumentFormat, DocumentMetadata, FormatAdapter, LoadError,
@@ -30,14 +30,8 @@ impl FormatAdapter for TxtAdapter {
     }
 
     fn load(&self, input: AdapterInput<'_>) -> Result<AdapterOutput, LoadError> {
-        let (decoded, used_gb18030) = decode(input.bytes)?;
-        let text = normalise_newlines(&decoded);
-        if text.len() > input.limits.max_text_bytes {
-            return Err(LoadError::TextTooLarge { limit: input.limits.max_text_bytes });
-        }
-        if looks_binary(&text) {
-            return Err(LoadError::UnsupportedFormat(input.path.to_path_buf()));
-        }
+        let (text, used_gb18030) =
+            decode_and_sanitise(input.bytes, input.path, input.limits.max_text_bytes)?;
 
         let title =
             input.path.file_stem().and_then(|name| name.to_str()).unwrap_or("Untitled").to_owned();
@@ -57,21 +51,74 @@ impl FormatAdapter for TxtAdapter {
     }
 }
 
-fn decode(bytes: &[u8]) -> Result<(String, bool), LoadError> {
-    let without_bom = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
-    if let Ok(text) = std::str::from_utf8(without_bom) {
-        return Ok((text.to_owned(), false));
+fn decode_and_sanitise(
+    bytes: Vec<u8>,
+    path: &Path,
+    max_text_bytes: usize,
+) -> Result<(String, bool), LoadError> {
+    let has_bom = bytes.starts_with(b"\xef\xbb\xbf");
+    let slice = if has_bom { &bytes[3..] } else { &bytes[..] };
+    if let Ok(utf8) = std::str::from_utf8(slice) {
+        if looks_binary(utf8) {
+            return Err(LoadError::UnsupportedFormat(path.to_path_buf()));
+        }
+        if !has_bom && !needs_sanitisation(utf8) {
+            if bytes.len() > max_text_bytes {
+                return Err(LoadError::TextTooLarge { limit: max_text_bytes });
+            }
+            // SAFETY: `slice == &bytes[..]` was already validated as UTF-8
+            // above.
+            let text = String::from_utf8(bytes).expect("validated UTF-8");
+            return Ok((text, false));
+        }
+        let text = sanitise_text(utf8, max_text_bytes)?;
+        return Ok((text, false));
     }
 
-    let (text, _, had_errors) = GBK.decode(bytes);
-    if had_errors { Err(LoadError::InvalidTextEncoding) } else { Ok((text.into_owned(), true)) }
+    let (decoded, _, had_errors) = GB18030.decode(&bytes);
+    if had_errors {
+        return Err(LoadError::InvalidTextEncoding);
+    }
+    if looks_binary(&decoded) {
+        return Err(LoadError::UnsupportedFormat(path.to_path_buf()));
+    }
+    let text = if needs_sanitisation(&decoded) {
+        sanitise_text(&decoded, max_text_bytes)?
+    } else {
+        if decoded.len() > max_text_bytes {
+            return Err(LoadError::TextTooLarge { limit: max_text_bytes });
+        }
+        decoded.into_owned()
+    };
+    Ok((text, true))
 }
 
-fn normalise_newlines(text: &str) -> String {
-    if !text.contains('\r') {
-        return text.to_owned();
+fn needs_sanitisation(text: &str) -> bool {
+    text.chars().any(|character| {
+        character == '\r' || (character.is_control() && !matches!(character, '\n' | '\t'))
+    })
+}
+
+fn sanitise_text(text: &str, max_text_bytes: usize) -> Result<String, LoadError> {
+    let mut output = String::with_capacity(text.len().min(max_text_bytes));
+    let mut chars = text.chars().peekable();
+    while let Some(character) = chars.next() {
+        match character {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                output.push('\n');
+            }
+            '\n' | '\t' => output.push(character),
+            other if other.is_control() => {}
+            other => output.push(other),
+        }
+        if output.len() > max_text_bytes {
+            return Err(LoadError::TextTooLarge { limit: max_text_bytes });
+        }
     }
-    text.replace("\r\n", "\n").replace('\r', "\n")
+    Ok(output)
 }
 
 fn looks_binary(text: &str) -> bool {
@@ -95,22 +142,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn normalises_all_common_newlines() {
-        assert_eq!(normalise_newlines("a\r\nb\rc\n"), "a\nb\nc\n");
+    fn normalises_all_common_newlines_and_sanitises_control_chars() {
+        assert_eq!(sanitise_text("a\r\nb\rc\n", 1024).unwrap(), "a\nb\nc\n");
+        assert_eq!(sanitise_text("a\tb\x1b[31mred\x07", 1024).unwrap(), "a\tb[31mred");
     }
 
     #[test]
     fn decodes_utf8_bom() {
-        let (text, fallback) = decode(b"\xef\xbb\xbfhello").unwrap();
+        let (text, fallback) =
+            decode_and_sanitise(b"\xef\xbb\xbfhello".to_vec(), Path::new("a.txt"), 1024).unwrap();
         assert_eq!(text, "hello");
         assert!(!fallback);
     }
 
     #[test]
     fn decodes_gb18030_fallback() {
-        let (bytes, _, had_errors) = GBK.encode("第一章");
+        let (bytes, _, had_errors) = GB18030.encode("第一章");
         assert!(!had_errors);
-        let (text, fallback) = decode(&bytes).unwrap();
+        let (text, fallback) =
+            decode_and_sanitise(bytes.into_owned(), Path::new("a.txt"), 1024).unwrap();
         assert_eq!(text, "第一章");
         assert!(fallback);
     }

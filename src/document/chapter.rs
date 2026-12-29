@@ -2,6 +2,9 @@ use std::collections::HashSet;
 
 use super::TocEntry;
 
+const MAX_HEADING_CHARS: usize = 80;
+const MAX_COMPOUND_HEADING_CHARS: usize = 100;
+
 pub(crate) fn detect_chapter_headings(text: &str) -> Vec<TocEntry> {
     let mut entries = Vec::new();
     let mut seen_volumes = HashSet::<String>::new();
@@ -17,6 +20,15 @@ pub(crate) fn detect_chapter_headings(text: &str) -> Vec<TocEntry> {
             match marker.kind {
                 MarkerKind::Volume if volume_has_boundary(heading, marker.end) => {
                     let chapter = find_compound_chapter(heading, marker.end);
+                    let max_chars = if chapter.is_some() {
+                        MAX_COMPOUND_HEADING_CHARS
+                    } else {
+                        MAX_HEADING_CHARS
+                    };
+                    if !is_heading_length_and_shape_valid(heading, max_chars) {
+                        byte_offset += line.len() + 1;
+                        continue;
+                    }
                     let volume_end = chapter.map_or(heading.len(), |chapter| chapter.start);
                     let volume_label = heading[..volume_end].trim_end();
                     if seen_volumes.insert(volume_label.to_owned()) {
@@ -35,7 +47,10 @@ pub(crate) fn detect_chapter_headings(text: &str) -> Vec<TocEntry> {
                         });
                     }
                 }
-                MarkerKind::Chapter if chapter_marker_is_valid(heading, marker) => {
+                MarkerKind::Chapter
+                    if chapter_marker_is_valid(heading, marker)
+                        && is_heading_length_and_shape_valid(heading, MAX_HEADING_CHARS) =>
+                {
                     entries.push(TocEntry {
                         label: heading.to_owned(),
                         offset: line_offset,
@@ -44,7 +59,9 @@ pub(crate) fn detect_chapter_headings(text: &str) -> Vec<TocEntry> {
                 }
                 _ => {}
             }
-        } else if let Some(label) = match_standalone_heading(heading) {
+        } else if is_heading_length_and_shape_valid(heading, MAX_HEADING_CHARS)
+            && let Some(label) = match_standalone_heading(heading)
+        {
             entries.push(TocEntry { label: label.to_owned(), offset: line_offset, depth: 0 });
         }
 
@@ -117,17 +134,28 @@ fn is_heading_boundary(character: char) -> bool {
         || matches!(character, ':' | '：' | '-' | '—' | '–' | '·' | '、' | '.' | '．')
 }
 
+fn is_heading_length_and_shape_valid(line: &str, max_chars: usize) -> bool {
+    !line.contains('。') && line.chars().count() <= max_chars
+}
+
 fn match_standalone_heading(line: &str) -> Option<&str> {
     for special in ["序章", "终章", "尾声", "楔子", "引子", "番外", "代序", "跋", "尾聲"]
     {
-        if line.starts_with(special) {
+        if let Some(rest) = line.strip_prefix(special)
+            && rest.chars().next().is_none_or(|character| {
+                is_heading_boundary(character) || is_number_character(character)
+            })
+        {
             return Some(special);
         }
     }
     if let Some(rest) = line.strip_prefix("Chapter ").or_else(|| line.strip_prefix("CHAPTER ")) {
         let digits_end = rest.chars().take_while(char::is_ascii_digit).count();
         if digits_end > 0 {
-            return Some(&line[.."Chapter ".len() + digits_end]);
+            let after_digits = &rest[digits_end..];
+            if after_digits.chars().next().is_none_or(is_heading_boundary) {
+                return Some(&line[.."Chapter ".len() + digits_end]);
+            }
         }
     }
     None
@@ -227,6 +255,9 @@ mod tests {
             "第二部长篇小说并不是卷名。",
             "他说到第二回往事时停了下来。",
             "这里没有章节标题。",
+            "跋山涉水走了三天三夜，他终于看见了城墙。",
+            "引子烧尽之后，火药桶轰然炸开。",
+            "第一回见到她的时候，天正下着瓢泼大雨，街上空无一人。",
         ] {
             assert!(detected(text).is_empty(), "input: {text:?}");
         }

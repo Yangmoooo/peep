@@ -1,10 +1,11 @@
 use std::cmp::Ordering;
+use std::collections::HashMap;
 
 use percent_encoding::percent_decode_str;
 use scraper::node::Node;
 use scraper::{Html, Selector};
 
-use super::super::toc::{label_is_landmark, labels_compatible};
+use super::super::toc::{label_is_landmark, labels_compatible, semantic_key};
 use super::{
     AssembledDocument, TocEntry, archive_parent, collapse_whitespace, detect_chapter_headings,
     normalise_archive_name, normalise_relative_archive_path, restricted_xml_options,
@@ -149,12 +150,114 @@ pub(super) fn parse_ncx(source: &str, ncx_path: &str) -> Vec<RawTocEntry> {
         .collect()
 }
 
-pub(super) fn resolve(raw: Vec<RawTocEntry>, assembled: &AssembledDocument) -> ResolvedToc {
+pub(super) struct NavigationIndex {
+    sections_by_path: HashMap<String, usize>,
+    section_headings: Vec<SemanticIndex>,
+    global_headings: SemanticIndex,
+    detected: Option<Vec<TocEntry>>,
+    detected_global: Option<SemanticIndex>,
+}
+
+impl NavigationIndex {
+    pub(super) fn new(assembled: &AssembledDocument) -> Self {
+        let mut sections_by_path = HashMap::with_capacity(assembled.rendered_sections.len());
+        let mut section_headings = Vec::with_capacity(assembled.rendered_sections.len());
+        let mut global_items = Vec::new();
+        for (index, section) in assembled.rendered_sections.iter().enumerate() {
+            sections_by_path.entry(section.path.clone()).or_insert(index);
+            let mut local_items = Vec::with_capacity(section.headings.len());
+            for heading in &section.headings {
+                let key = semantic_key(&heading.label);
+                global_items.push((key.clone(), heading.offset));
+                local_items.push((key, heading.offset));
+            }
+            section_headings.push(SemanticIndex::new(local_items));
+        }
+        Self {
+            sections_by_path,
+            section_headings,
+            global_headings: SemanticIndex::new(global_items),
+            detected: None,
+            detected_global: None,
+        }
+    }
+
+    pub(super) fn into_detected(self) -> Option<Vec<TocEntry>> { self.detected }
+
+    fn ensure_detected(&mut self, assembled: &AssembledDocument) {
+        if self.detected.is_some() {
+            return;
+        }
+        let detected = detect_chapter_headings(&assembled.text);
+        let items = detected
+            .iter()
+            .map(|entry| (semantic_key(entry.label()), entry.offset()))
+            .collect::<Vec<_>>();
+        self.detected_global = Some(SemanticIndex::new(items));
+        self.detected = Some(detected);
+    }
+}
+
+struct SemanticIndex {
+    items: Vec<(String, usize)>,
+}
+
+impl SemanticIndex {
+    fn new(mut items: Vec<(String, usize)>) -> Self {
+        items.sort_by(|left, right| left.0.cmp(&right.0));
+        Self { items }
+    }
+
+    fn unique_match(&self, key: &str, key_chars: usize) -> Option<usize> {
+        let mut found = None;
+        let mut record = |offset: usize| -> bool {
+            if found.is_some() {
+                return false;
+            }
+            found = Some(offset);
+            true
+        };
+
+        let start = self.items.partition_point(|(candidate, _)| candidate.as_str() < key);
+        for (candidate, offset) in &self.items[start..] {
+            if candidate == key || (key_chars >= 2 && candidate.starts_with(key)) {
+                if !record(*offset) {
+                    return None;
+                }
+            } else {
+                break;
+            }
+        }
+
+        if key_chars > 2 {
+            for (byte_end, _) in key.char_indices().skip(2) {
+                let prefix = &key[..byte_end];
+                let idx = self.items.partition_point(|(candidate, _)| candidate.as_str() < prefix);
+                for (candidate, offset) in &self.items[idx..] {
+                    if candidate == prefix {
+                        if !record(*offset) {
+                            return None;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+
+        found
+    }
+}
+
+pub(super) fn resolve(
+    raw: Vec<RawTocEntry>,
+    assembled: &AssembledDocument,
+    index: &mut NavigationIndex,
+) -> ResolvedToc {
     let raw_count = raw.len();
-    let detected = detect_chapter_headings(&assembled.text);
     let mut resolved = Vec::new();
     for entry in raw {
-        if let Some(offset) = resolve_entry(&entry, assembled, &detected) {
+        if let Some(offset) = resolve_entry(&entry, assembled, index) {
             resolved.push(TocEntry { label: entry.label, offset, depth: entry.depth });
         }
     }
@@ -162,15 +265,9 @@ pub(super) fn resolve(raw: Vec<RawTocEntry>, assembled: &AssembledDocument) -> R
     let entries = longest_monotonic_subsequence(resolved).into_iter().fold(
         Vec::<TocEntry>::new(),
         |mut entries, entry| {
-            let duplicate_is_meaningful = entries.last().is_some_and(|previous| {
-                previous.offset == entry.offset
-                    && (previous.depth != entry.depth
-                        || labels_compatible(&previous.label, &entry.label))
-            });
-            if entries
-                .last()
-                .is_none_or(|previous| previous.offset != entry.offset || duplicate_is_meaningful)
-            {
+            if entries.last().is_none_or(|previous| {
+                previous.offset != entry.offset || previous.depth != entry.depth
+            }) {
                 entries.push(entry);
             }
             entries
@@ -212,10 +309,10 @@ fn coverage(candidate: &ResolvedToc) -> usize {
 fn resolve_entry(
     entry: &RawTocEntry,
     assembled: &AssembledDocument,
-    detected: &[TocEntry],
+    index: &mut NavigationIndex,
 ) -> Option<usize> {
-    let section =
-        assembled.rendered_sections.iter().find(|section| section.path == entry.target.path);
+    let section_idx = index.sections_by_path.get(&entry.target.path).copied();
+    let section = section_idx.map(|idx| &assembled.rendered_sections[idx]);
 
     if let (Some(section), Some(fragment)) = (section, entry.target.fragment.as_deref())
         && let Some(&offset) = section.anchors.get(fragment)
@@ -224,27 +321,17 @@ fn resolve_entry(
         return Some(offset);
     }
 
-    if let Some(section) = section {
-        let matches = section
-            .headings
-            .iter()
-            .filter(|heading| labels_compatible(&entry.label, &heading.label))
-            .map(|heading| heading.offset)
-            .collect::<Vec<_>>();
-        if matches.len() == 1 {
-            return matches.first().copied();
-        }
+    let entry_key = semantic_key(&entry.label);
+    let entry_chars = entry_key.chars().count();
+
+    if let Some(idx) = section_idx
+        && let Some(offset) = index.section_headings[idx].unique_match(&entry_key, entry_chars)
+    {
+        return Some(offset);
     }
 
-    let global_headings = assembled
-        .rendered_sections
-        .iter()
-        .flat_map(|section| &section.headings)
-        .filter(|heading| labels_compatible(&entry.label, &heading.label))
-        .map(|heading| heading.offset)
-        .collect::<Vec<_>>();
-    if global_headings.len() == 1 {
-        return global_headings.first().copied();
+    if let Some(offset) = index.global_headings.unique_match(&entry_key, entry_chars) {
+        return Some(offset);
     }
 
     if label_is_landmark(&entry.label)
@@ -258,26 +345,31 @@ fn resolve_entry(
             .or(Some(section.range.start));
     }
 
+    index.ensure_detected(assembled);
+
     if let Some(section) = section {
-        let matches = detected
-            .iter()
-            .filter(|candidate| {
-                section.range.contains(&candidate.offset)
-                    && labels_compatible(&entry.label, &candidate.label)
-            })
-            .map(|candidate| candidate.offset)
-            .collect::<Vec<_>>();
-        if matches.len() == 1 {
-            return matches.first().copied();
+        let detected = index.detected.as_deref().unwrap_or_default();
+        let start = detected.partition_point(|candidate| candidate.offset() < section.range.start);
+        let mut unique = None;
+        let mut ambiguous = false;
+        for candidate in &detected[start..] {
+            if candidate.offset() >= section.range.end {
+                break;
+            }
+            if labels_compatible(&entry.label, candidate.label()) {
+                if unique.is_some() {
+                    ambiguous = true;
+                    break;
+                }
+                unique = Some(candidate.offset());
+            }
+        }
+        if !ambiguous && let Some(offset) = unique {
+            return Some(offset);
         }
     }
 
-    let global_detected = detected
-        .iter()
-        .filter(|candidate| labels_compatible(&entry.label, &candidate.label))
-        .map(|candidate| candidate.offset)
-        .collect::<Vec<_>>();
-    (global_detected.len() == 1).then(|| global_detected[0])
+    index.detected_global.as_ref().and_then(|global| global.unique_match(&entry_key, entry_chars))
 }
 
 fn target_matches_label(
@@ -286,10 +378,10 @@ fn target_matches_label(
     offset: usize,
     label: &str,
 ) -> bool {
-    let sample = assembled.text[offset..section.range.end]
-        .chars()
-        .take(FRAGMENT_TEXT_LOOKAHEAD_CHARS)
-        .collect::<String>();
+    let Some(slice) = assembled.text.get(offset..section.range.end) else {
+        return false;
+    };
+    let sample = slice.chars().take(FRAGMENT_TEXT_LOOKAHEAD_CHARS).collect::<String>();
     if sample
         .lines()
         .map(str::trim)

@@ -2,7 +2,10 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
+
+use crate::text_util::{floor_char_boundary, grapheme_display_width};
+
+const MAX_CACHED_WRAPPED_LINES: usize = 4_096;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VisualLine {
@@ -26,12 +29,13 @@ pub struct Viewport {
     height: usize,
     wrapped: HashMap<usize, Vec<VisualLine>>,
     max_anchor: Option<usize>,
+    visible_end_cache: Option<(usize, usize, usize, usize)>,
 }
 
 impl Viewport {
     pub fn new(text: &str, anchor: usize) -> Self {
         let (line_starts, line_char_starts, total_chars) = index_hard_lines(text);
-        let anchor = floor_char_boundary(text, anchor.min(text.len()));
+        let anchor = floor_char_boundary(text, anchor);
         Self {
             line_starts,
             line_char_starts,
@@ -41,6 +45,7 @@ impl Viewport {
             height: 1,
             wrapped: HashMap::new(),
             max_anchor: None,
+            visible_end_cache: None,
         }
     }
 
@@ -137,6 +142,10 @@ impl Viewport {
             hard_line += 1;
             segment = 0;
         }
+        let end_chars = lines
+            .last()
+            .map_or(0, |last| last.char_start + text[last.range.clone()].chars().count());
+        self.visible_end_cache = Some((self.anchor, self.width, self.height, end_chars));
         lines
     }
 
@@ -146,11 +155,19 @@ impl Viewport {
         if self.total_chars == 0 {
             return 0.0;
         }
-        let lines = self.visible_lines(text, self.height);
-        let Some(last) = lines.last() else {
-            return 0.0;
+        let end_chars = match self.visible_end_cache {
+            Some((anchor, width, height, cached))
+                if anchor == self.anchor && width == self.width && height == self.height =>
+            {
+                cached
+            }
+            _ => {
+                if self.visible_lines(text, self.height).is_empty() {
+                    return 0.0;
+                }
+                self.visible_end_cache.map_or(0, |(_, _, _, cached)| cached)
+            }
         };
-        let end_chars = last.char_start + text[last.range.clone()].chars().count();
         end_chars as f64 * 100.0 / self.total_chars as f64
     }
 
@@ -168,42 +185,49 @@ impl Viewport {
     }
 
     fn wrap_hard_line(&mut self, text: &str, index: usize) -> &Vec<VisualLine> {
-        self.wrapped.entry(index).or_insert_with(|| {
+        if !self.wrapped.contains_key(&index) {
+            if self.wrapped.len() >= MAX_CACHED_WRAPPED_LINES {
+                self.wrapped
+                    .retain(|&cached, _| cached.abs_diff(index) <= MAX_CACHED_WRAPPED_LINES / 4);
+                if self.wrapped.len() >= MAX_CACHED_WRAPPED_LINES {
+                    self.wrapped.clear();
+                }
+            }
             let start = self.line_starts[index];
             let end =
                 self.line_starts.get(index + 1).map_or(text.len(), |next| next.saturating_sub(1));
             let slice = &text[start..end];
-            if slice.is_empty() {
-                return vec![VisualLine {
-                    range: start..start,
-                    char_start: self.line_char_starts[index],
-                }];
-            }
-
-            let mut lines = Vec::new();
-            let mut segment_start = start;
-            let mut segment_char_start = self.line_char_starts[index];
-            let mut segment_chars = 0_usize;
-            let mut columns = 0_usize;
-            for (relative, grapheme) in slice.grapheme_indices(true) {
-                let width = UnicodeWidthStr::width(grapheme);
-                if columns > 0 && columns.saturating_add(width) > self.width {
-                    let split = start + relative;
-                    lines.push(VisualLine {
-                        range: segment_start..split,
-                        char_start: segment_char_start,
-                    });
-                    segment_start = split;
-                    segment_char_start += segment_chars;
-                    segment_chars = 0;
-                    columns = 0;
+            let lines = if slice.is_empty() {
+                vec![VisualLine { range: start..start, char_start: self.line_char_starts[index] }]
+            } else {
+                let mut lines = Vec::new();
+                let mut segment_start = start;
+                let mut segment_char_start = self.line_char_starts[index];
+                let mut segment_chars = 0_usize;
+                let mut columns = 0_usize;
+                for (relative, grapheme) in slice.grapheme_indices(true) {
+                    let width = grapheme_display_width(grapheme);
+                    if columns > 0 && columns.saturating_add(width) > self.width {
+                        let split = start + relative;
+                        lines.push(VisualLine {
+                            range: segment_start..split,
+                            char_start: segment_char_start,
+                        });
+                        segment_start = split;
+                        segment_char_start += segment_chars;
+                        segment_chars = 0;
+                        columns = 0;
+                    }
+                    columns = columns.saturating_add(width);
+                    segment_chars += grapheme.chars().count();
                 }
-                columns = columns.saturating_add(width);
-                segment_chars += grapheme.chars().count();
-            }
-            lines.push(VisualLine { range: segment_start..end, char_start: segment_char_start });
-            lines
-        })
+                lines
+                    .push(VisualLine { range: segment_start..end, char_start: segment_char_start });
+                lines
+            };
+            self.wrapped.insert(index, lines);
+        }
+        &self.wrapped[&index]
     }
 
     fn byte_at_char(&self, text: &str, char_offset: usize) -> usize {
@@ -219,8 +243,8 @@ impl Viewport {
         text[start..end].char_indices().nth(local).map_or(end, |(offset, _)| start + offset)
     }
 
-    fn char_at_byte(&self, text: &str, byte_offset: usize) -> usize {
-        let byte_offset = floor_char_boundary(text, byte_offset.min(text.len()));
+    pub(crate) fn char_at_byte(&self, text: &str, byte_offset: usize) -> usize {
+        let byte_offset = floor_char_boundary(text, byte_offset);
         let hard_line =
             self.line_starts.partition_point(|start| *start <= byte_offset).saturating_sub(1);
         let start = self.line_starts[hard_line];
@@ -263,13 +287,6 @@ fn index_hard_lines(text: &str) -> (Vec<usize>, Vec<usize>, usize) {
     (line_starts, line_char_starts, chars)
 }
 
-fn floor_char_boundary(text: &str, mut offset: usize) -> usize {
-    while offset > 0 && !text.is_char_boundary(offset) {
-        offset -= 1;
-    }
-    offset
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -282,6 +299,17 @@ mod tests {
         let lines = viewport.visible_lines(text, 4);
         assert_eq!(&text[lines[0].range()], "中文");
         assert_eq!(&text[lines[1].range()], "测试");
+    }
+
+    #[test]
+    fn counts_tabs_as_four_display_columns_without_changing_byte_offsets() {
+        let text = "\tabcd";
+        let mut viewport = Viewport::new(text, 0);
+        viewport.set_width(6);
+        let lines = viewport.visible_lines(text, 4);
+        assert_eq!(&text[lines[0].range()], "\tab");
+        assert_eq!(lines[1].range().start, 3);
+        assert_eq!(&text[lines[1].range()], "cd");
     }
 
     #[test]

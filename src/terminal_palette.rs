@@ -29,7 +29,12 @@ mod imp {
 
     use super::DefaultColors;
 
+    const MAX_PROBE_BYTES: usize = 4_096;
+
     pub(super) fn detect_default_colors(timeout: Duration) -> Option<DefaultColors> {
+        if std::env::var_os("TERM").is_some_and(|term| term == "dumb") {
+            return None;
+        }
         let mut input =
             OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open("/dev/tty").ok()?;
         let mut output = OpenOptions::new().write(true).open("/dev/tty").ok()?;
@@ -43,7 +48,13 @@ mod imp {
             loop {
                 match input.read(&mut chunk) {
                     Ok(0) => break,
-                    Ok(count) => buffer.extend_from_slice(&chunk[..count]),
+                    Ok(count) => {
+                        let remaining = MAX_PROBE_BYTES.saturating_sub(buffer.len());
+                        if remaining == 0 {
+                            return parse_default_colors(&buffer);
+                        }
+                        buffer.extend_from_slice(&chunk[..count.min(remaining)]);
+                    }
                     Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
                     Err(_) => return None,
@@ -70,10 +81,13 @@ mod imp {
         let prefix = format!("\x1B]{slot};");
         let start = buffer.windows(prefix.len()).position(|window| window == prefix.as_bytes())?;
         let rest = &buffer[start + prefix.len()..];
-        let end = rest
-            .iter()
-            .position(|byte| *byte == 0x07)
-            .or_else(|| rest.windows(2).position(|window| window == b"\x1B\\"))?;
+        let bel = rest.iter().position(|byte| *byte == 0x07);
+        let st = rest.windows(2).position(|window| window == b"\x1B\\");
+        let end = match (bel, st) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) | (None, Some(a)) => a,
+            (None, None) => return None,
+        };
         parse_osc_rgb(std::str::from_utf8(&rest[..end]).ok()?)
     }
 
@@ -106,6 +120,12 @@ mod imp {
             assert_eq!(
                 parse_default_colors(
                     b"\x1B]11;rgb:ffff/ffff/ffff\x07\x1B]10;rgb:1111/2222/3333\x1B\\"
+                ),
+                Some(DefaultColors { foreground: (17, 34, 51), background: (255, 255, 255) })
+            );
+            assert_eq!(
+                parse_default_colors(
+                    b"\x1B]10;rgb:1111/2222/3333\x1B\\\x1B]11;rgb:ffff/ffff/ffff\x07"
                 ),
                 Some(DefaultColors { foreground: (17, 34, 51), background: (255, 255, 255) })
             );

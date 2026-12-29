@@ -5,6 +5,7 @@ use scraper::Html;
 use scraper::node::Node;
 
 use super::{TextStyle, TextStyleKind, restricted_xml_options};
+use crate::text_util::floor_char_boundary;
 
 #[derive(Debug)]
 pub(super) struct RenderedContent {
@@ -35,12 +36,20 @@ struct ElementFrame {
     style_start: usize,
     heading_level: Option<u8>,
     paragraph_block: bool,
-    table_row: bool,
+    line_block: bool,
     preformatted: bool,
     table_cell: bool,
 }
 
 impl RenderSink {
+    fn record_anchors<'a>(&mut self, anchors: impl IntoIterator<Item = &'a str>) {
+        for anchor in anchors {
+            if !anchor.is_empty() {
+                self.anchors.entry(anchor.to_owned()).or_insert(self.text.len());
+            }
+        }
+    }
+
     fn enter_element<'a>(
         &mut self,
         name: &str,
@@ -49,21 +58,20 @@ impl RenderSink {
         let heading_level = heading_level(name);
         let paragraph_block =
             matches!(name, "p" | "blockquote" | "pre" | "li") || heading_level.is_some();
-        let table_row = name == "tr";
+        let line_block = matches!(
+            name,
+            "div" | "section" | "article" | "header" | "footer" | "dt" | "dd" | "tr"
+        );
         if paragraph_block {
             self.ensure_newlines(2);
-        } else if table_row {
+        } else if line_block {
             self.ensure_newlines(1);
         }
         if name == "li" {
             self.push_literal("- ");
         }
 
-        for anchor in anchors {
-            if !anchor.is_empty() {
-                self.anchors.entry(anchor.to_owned()).or_insert(self.text.len());
-            }
-        }
+        self.record_anchors(anchors);
 
         let style_start = self.text.len();
         let preformatted = name == "pre";
@@ -74,7 +82,7 @@ impl RenderSink {
             style_start,
             heading_level,
             paragraph_block,
-            table_row,
+            line_block,
             preformatted,
             table_cell: matches!(name, "td" | "th"),
         }
@@ -95,7 +103,7 @@ impl RenderSink {
         {
             self.styles.push(TextStyle { range: frame.style_start..style_end, kind });
         }
-        if let Some(depth) = frame.heading_level {
+        if let Some(level) = frame.heading_level {
             let rendered = &self.text[frame.style_start..style_end];
             let label = rendered.trim();
             if !label.is_empty() {
@@ -103,7 +111,7 @@ impl RenderSink {
                 self.headings.push(RenderedHeading {
                     label: label.to_owned(),
                     offset: frame.style_start + leading,
-                    depth,
+                    depth: level.saturating_sub(1),
                 });
             }
         }
@@ -113,19 +121,35 @@ impl RenderSink {
         }
         if frame.paragraph_block {
             self.ensure_newlines(2);
-        } else if frame.table_row {
+        } else if frame.line_block {
             self.ensure_newlines(1);
         }
     }
 
     fn push_text(&mut self, value: &str) {
         if self.pre_depth > 0 {
-            self.text.push_str(&value.replace("\r\n", "\n").replace('\r', "\n"));
+            let mut chars = value.chars().peekable();
+            while let Some(character) = chars.next() {
+                match character {
+                    '\r' => {
+                        if chars.peek() == Some(&'\n') {
+                            chars.next();
+                        }
+                        self.text.push('\n');
+                    }
+                    '\n' | '\t' => self.text.push(character),
+                    other if other.is_control() => {}
+                    other => self.text.push(other),
+                }
+            }
             return;
         }
         for character in value.chars() {
             if character.is_whitespace() {
                 self.pending_space = true;
+                continue;
+            }
+            if character.is_control() {
                 continue;
             }
             if self.pending_space
@@ -145,6 +169,20 @@ impl RenderSink {
         }
         self.pending_space = false;
         self.text.push_str(value);
+    }
+
+    fn push_break(&mut self) {
+        self.pending_space = false;
+        while self.text.ends_with([' ', '\t']) {
+            self.text.pop();
+        }
+        if self.text.is_empty() {
+            return;
+        }
+        let existing = self.text.chars().rev().take_while(|character| *character == '\n').count();
+        if existing < 2 {
+            self.text.push('\n');
+        }
     }
 
     fn ensure_newlines(&mut self, count: usize) {
@@ -167,11 +205,14 @@ impl RenderSink {
         }
         let len = self.text.len();
         for style in &mut self.styles {
-            style.range.end = style.range.end.min(len);
+            style.range.end = floor_char_boundary(&self.text, style.range.end.min(len));
         }
-        self.styles.retain(|style| style.range.start < style.range.end);
-        self.headings.retain(|heading| heading.offset < len);
-        self.anchors.retain(|_, offset| *offset <= len);
+        self.styles.retain(|style| {
+            style.range.start < style.range.end && self.text.is_char_boundary(style.range.start)
+        });
+        self.headings
+            .retain(|heading| heading.offset < len && self.text.is_char_boundary(heading.offset));
+        self.anchors.retain(|_, offset| *offset <= len && self.text.is_char_boundary(*offset));
         RenderedContent {
             text: self.text,
             styles: self.styles,
@@ -213,17 +254,24 @@ fn walk_xml(node: roxmltree::Node<'_, '_>, sink: &mut RenderSink) {
     if skipped_element(&name) {
         return;
     }
-    if name == "br" {
-        sink.ensure_newlines(1);
-        return;
-    }
-    if name == "img" {
-        sink.push_literal("[Image]");
-        return;
-    }
     let anchors = [node.attribute("id"), (name == "a").then(|| node.attribute("name")).flatten()]
         .into_iter()
         .flatten();
+    if name == "br" {
+        sink.push_break();
+        sink.record_anchors(anchors);
+        return;
+    }
+    if name == "hr" {
+        sink.ensure_newlines(2);
+        sink.record_anchors(anchors);
+        return;
+    }
+    if name == "img" {
+        sink.record_anchors(anchors);
+        sink.push_literal("[Image]");
+        return;
+    }
     let frame = sink.enter_element(&name, anchors);
     for child in node.children() {
         walk_xml(child, sink);
@@ -239,18 +287,25 @@ fn walk_html(node: NodeRef<'_, Node>, sink: &mut RenderSink) {
             if skipped_element(name) {
                 return;
             }
-            if name == "br" {
-                sink.ensure_newlines(1);
-                return;
-            }
-            if name == "img" {
-                sink.push_literal("[Image]");
-                return;
-            }
             let anchors =
                 [element.attr("id"), (name == "a").then(|| element.attr("name")).flatten()]
                     .into_iter()
                     .flatten();
+            if name == "br" {
+                sink.push_break();
+                sink.record_anchors(anchors);
+                return;
+            }
+            if name == "hr" {
+                sink.ensure_newlines(2);
+                sink.record_anchors(anchors);
+                return;
+            }
+            if name == "img" {
+                sink.record_anchors(anchors);
+                sink.push_literal("[Image]");
+                return;
+            }
             let frame = sink.enter_element(name, anchors);
             for child in node.children() {
                 walk_html(child, sink);

@@ -31,7 +31,7 @@ pub(crate) fn label_is_landmark(label: &str) -> bool {
         || key.starts_with("版權")
 }
 
-fn semantic_key(label: &str) -> String {
+pub(crate) fn semantic_key(label: &str) -> String {
     label
         .chars()
         .filter(|character| character.is_alphanumeric())
